@@ -5,7 +5,7 @@ $projectRoot = Split-Path -Parent $PSScriptRoot
 $extensionDir = Join-Path $projectRoot "extension"
 
 $manifest = Get-Content -LiteralPath (Join-Path $extensionDir "manifest.json") -Raw -Encoding UTF8 | ConvertFrom-Json
-foreach ($file in @($manifest.background.service_worker, $manifest.action.default_popup, 'popup/roles.js', 'popup/workspace.css', 'lib/profiles.js', 'lib/follow.js', 'lib/watchdog.js') + @($manifest.content_scripts | ForEach-Object { $_.js })) {
+foreach ($file in @($manifest.background.service_worker, $manifest.action.default_popup, 'popup/roles.js', 'popup/workspace.css', 'lib/profiles.js', 'lib/follow.js', 'lib/watchdog.js', 'lib/materials.js', 'lib/vault.js', 'studio/index.html', 'studio/studio.css', 'studio/studio.js', 'studio/form.js') + @($manifest.content_scripts | ForEach-Object { $_.js })) {
   if (-not (Test-Path -LiteralPath (Join-Path $extensionDir $file) -PathType Leaf)) {
     throw "缺少扩展文件 $file"
   }

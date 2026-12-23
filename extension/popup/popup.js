@@ -43,6 +43,11 @@
     $('includeClosing').dispatchEvent(new Event('change'));
     hydrating = false;
     updateDynamic();
+    let day = S.todayKey(new Date());
+    setInterval(() => {
+      const now = S.todayKey(new Date());
+      if (day !== now) { day = now; updateDynamic(); }
+    }, 30000);
     if (isFull) {
       globalThis.checkJobWorker().catch(() => {});
       const worker = await send({ type: 'PING' });
@@ -59,7 +64,8 @@
   }
 
   async function loadState() {
-    const stored = await chrome.storage.local.get([K.config, K.runState, K.history, K.scheduleState]);
+    const stored = await chrome.storage.local.get([K.config, K.runState, K.history, K.scheduleState, K.platformLimitDay]);
+    state.platformLimitDay = stored[K.platformLimitDay];
     state.config = S.normalizeConfig(stored[K.config]);
     state.run = S.normalizeRunState(stored[K.runState]);
     state.history = S.normalizeHistory(stored[K.history]);
@@ -72,7 +78,8 @@
   }
 
   async function refreshState() {
-    const stored = await chrome.storage.local.get([K.runState, K.history, K.scheduleState]);
+    const stored = await chrome.storage.local.get([K.runState, K.history, K.scheduleState, K.platformLimitDay]);
+    state.platformLimitDay = stored[K.platformLimitDay];
     state.run = S.normalizeRunState(stored[K.runState]);
     state.history = S.normalizeHistory(stored[K.history]);
     if (stored[K.scheduleState] && typeof stored[K.scheduleState] === 'object') {
@@ -444,6 +451,12 @@
   }
 
   function bindEvents() {
+    $('openStudio').addEventListener('click',async()=>{
+      const [tab]=await chrome.tabs.query({active:true,currentWindow:true});
+      const target=tab?.url?.startsWith('https://') && !/(^|\.)zhipin\.com$/i.test(new URL(tab.url).hostname)
+        ? '?tab='+tab.id : '';
+      await chrome.tabs.create({url:chrome.runtime.getURL('studio/index.html'+target)});
+    });
     $('reloadOnly').addEventListener('click', () => reloadIdle().catch(e=>setFeedback(e.message,'error')));
     $('auditOnly').addEventListener('click', () => reviewMissing(false));
     $('auditMissing').addEventListener('click', () => armThenRun('auditMissing', () => reviewMissing(true)));
@@ -490,6 +503,10 @@
     chrome.storage.onChanged.addListener((changes, areaName) => {
       if (areaName !== 'local') return;
       let changed = false;
+      if (changes[K.platformLimitDay]) {
+        state.platformLimitDay = changes[K.platformLimitDay].newValue;
+        changed = true;
+      }
       if (changes[K.config]?.newValue && !hydrating) {
         const incoming = S.normalizeConfig(changes[K.config].newValue);
         if (JSON.stringify(incoming.roleBook) !== JSON.stringify(state.config.roleBook)) {
@@ -840,8 +857,9 @@
     const limitBtn = $('untilLimitBtn');
     const quick = $('quickMode').checked;
     limitBtn.hidden = !quick || run.active;
-    limitBtn.disabled = hydrating || run.active || startingLimit;
-    limitBtn.textContent = startingLimit ? '正在启动…' : '一键投到上限';
+    const blocked = S.platformBlocked(state.platformLimitDay, run);
+    limitBtn.disabled = hydrating || run.active || startingLimit || blocked;
+    limitBtn.textContent = blocked ? '今日平台已达上限' : startingLimit ? '正在启动…' : '一键投到上限';
     if (quick) startBtn.textContent = '投 ' + cfg.quickTarget + ' 个';
     $('quickSteps').textContent = run.active ? '停止搜索后，已沟通岗位仍会按设置跟进。' :
       '自动沟通 · 补发话术 · 回复后发简历' + (max ? ' · 今日上限 ' + max + ' 个' : ' · 本地不限量');
@@ -861,7 +879,8 @@
       $('runMessage').textContent = run.current || '正在运行…';
       $('runCounts').textContent = S.summarizeRun(run);
     } else {
-      startBtn.disabled = startingLimit || hydrating;
+      startBtn.disabled = startingLimit || hydrating || blocked;
+      if (blocked) $('quickSteps').textContent = '已达到平台上限，今天仍可筛选和核对已有会话。';
       dryBtn.disabled = startingLimit || hydrating;
       stopBtn.hidden = true;
       if (run.startedAt) {
@@ -1006,6 +1025,7 @@
     $('listActions').hidden = run.active || !items.length || (!run.dryRun && !run.pool) || run.reason === 'goal_met';
     $('legacyLabel').hidden = !items.some(row => !row.jobId);
     $('applyList').textContent = run.pool ? '仅重试本列表未沟通岗位' : '只投本列表';
+    $('applyList').disabled = S.platformBlocked(state.platformLimitDay, run);
     $('exportCandidates').disabled = !items.length;
     $('candidateHint').textContent = (run.dryRun ? '仅筛选，未发消息。' : '沟通与附件状态见下方日志。') +
       (run.counts.matched > items.length ? '显示最近 200 条。' : '') + '未注明的字段显示为 —。';
@@ -1042,6 +1062,7 @@
       const review = r.follow?.state === 'review';
       if (review || !r.verifiedAt) row.className = 'needs-check';
       row.textContent = [r.company, r.title, r.greetingStatus, r.resumeStatus,
+        r.material ? '资料 · '+r.material.name+' / v'+r.material.revision : '',
         !r.verifiedAt && r.auditNote ? r.auditNote : review ? r.follow.note : ''].filter(Boolean).join('｜');
       return row;
     }));
@@ -1073,6 +1094,7 @@
         '仅此岗自动补发交流词，收到对方文字回复后发简历');
       const button = document.createElement('button');
       button.id = 'applyOne';
+      button.disabled = S.platformBlocked(state.platformLimitDay, run);
       button.className = 'btn btn-line';
       button.textContent = '只投这一岗';
       button.addEventListener('click', () => armThenRun('applyOne', async () => {

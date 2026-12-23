@@ -18,6 +18,7 @@
         </div>
       </div>
       <div class="top-actions">
+        <button id="openStudio" class="btn btn-line" type="button" title="按关键词管理文字、图片和 ZIP，或填入当前招聘表单">资料与平台</button>
         <span id="runBadge" class="badge badge-idle">空闲</span>
         <button id="openFull" class="icon-btn" type="button" title="在新标签页打开大面板" aria-label="在新标签页打开大面板">⤢</button>
       </div>
@@ -68,6 +69,9 @@
           <div class="role-layout">
             <aside class="card role-library">
               <div class="card-head"><h2>岗位方案</h2><button type="button" class="btn btn-tiny" id="newRole">＋ 新建</button></div>
+              <div class="field"><label for="rolePreset">从职业模板创建</label>
+                <select id="rolePreset"><option value="">选择职业…</option></select>
+              </div>
               <div id="roleList"></div>
               <p class="hint">修改仅影响之后启动的任务。已沟通的岗位沿用当时的文案。</p>
             </aside>
@@ -274,7 +278,7 @@
                 <option value="preview">只推荐话术，正式投递沿用平台默认沟通</option>
               </select>
             </div>
-            <label class="check-row"><input id="includeClosing" type="checkbox"><span>字数允许时，附上实习经历和演示视频说明</span></label>
+            <label class="check-row"><input id="includeClosing" type="checkbox"><span>字数允许时，附上当前岗位方案的结尾</span></label>
             <p class="hint">按职位名、技能和描述匹配。试运行可在日志展开全文。不会上传视频。</p>
             <label class="check-row"><input id="autoFollow" type="checkbox"><span>详细模式和定时任务也自动补发交流词、回复后发简历</span></label>
             <p class="hint">快速投递已包含自动跟进。上述首次沟通方式适用于详细模式和单岗。请保持 Edge 运行和 BOSS 登录，可在日志逐条停止跟进。</p>
@@ -425,7 +429,7 @@
       <span class="footer-brand">本地匹配 · 不读取密码</span>
     </footer>
   </div>
-  <script src="../lib/profiles.js"></script>
+  <script src="../lib/edition.js"></script><script src="../lib/profiles.js"></script>
   <script src="../lib/shared.js"></script>
   <script src="../lib/watchdog.js"></script>
   <script src="roles.js"></script>

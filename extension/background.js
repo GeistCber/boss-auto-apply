@@ -1,5 +1,5 @@
 /* BOSS 自动投递助手 — MV3 Service Worker */
-importScripts('lib/profiles.js', 'lib/shared.js', 'lib/follow.js', 'lib/watchdog.js');
+importScripts('lib/edition.js', 'lib/profiles.js', 'lib/shared.js', 'lib/materials.js', 'lib/vault.js', 'lib/follow.js', 'lib/watchdog.js');
 
 const S = self.BossShared;
 const K = S.STORAGE_KEYS;
@@ -33,8 +33,13 @@ async function ensureTickAlarm() {
 }
 
 async function initialize() {
-  const stored = await storageGet([K.config, K.runState, K.history, K.scheduleState, K.meta]);
+  const stored = await storageGet([K.config, K.runState, K.history, K.scheduleState, K.meta, K.platformLimitDay]);
   const writes = {};
+  const now = new Date();
+  // 旧版本把平台上限存放在最后一次运行中。升级时保留当天的停止状态。
+  if (stored[K.platformLimitDay] !== S.todayKey(now) && S.platformBlocked(null, stored[K.runState], now)) {
+    writes[K.platformLimitDay] = S.todayKey(now);
+  }
   const cfg = S.normalizeConfig(stored[K.config]);
   if (!stored[K.config]) writes[K.config] = cfg;
   if (!stored[K.runState] || typeof stored[K.runState] !== 'object') writes[K.runState] = S.emptyRunState();
@@ -106,13 +111,18 @@ async function startRunInternal(options) {
   const isAuto = source === 'schedule' || source === 'os-task';
   const untilLimit = source === 'until_limit';
   const quick = untilLimit || source === 'quick' || source === 'list';
-  const stored = await storageGet([K.config, K.runState, K.history, K.scheduleState, K.meta]);
+  const stored = await storageGet([K.config, K.runState, K.history, K.scheduleState, K.meta, K.platformLimitDay]);
   const cfg = S.normalizeConfig(options.pendingConfig || stored[K.config]);
   if (untilLimit && !cfg.quickMode) return { ok: false, message: '请打开快速筛选后再启动。' };
   const now = Date.now();
   const today = S.todayKey(new Date(now));
 
   const oldRun = S.normalizeRunState(stored[K.runState]);
+  if (!dryRun && S.platformBlocked(stored[K.platformLimitDay], oldRun, new Date(now))) {
+    const message = 'BOSS 已提示今日沟通达到上限，今天仅可筛选和核对已有会话。';
+    if (isAuto) await setScheduleNext(cfg, now, {lastResult:'skipped_limit',lastError:message});
+    return {ok:false,code:'DAILY_LIMIT',message};
+  }
   if (oldRun.active && now - (Number(oldRun.heartbeatAt) || Number(oldRun.startedAt) || 0) <= STALE_MS) {
     if (isAuto) await setScheduleNext(cfg, now, { lastResult: 'skipped_active' });
     return { ok: false, code: 'ALREADY_RUNNING', message: '已有投递任务正在运行。' };
@@ -143,6 +153,17 @@ async function startRunInternal(options) {
   }
 
   let queue = S.buildQueue(quick ? S.quickConfig(cfg) : cfg).queries;
+  let materials;
+  try {
+    materials = (await MaterialVault.list()).filter(m => m.kind==='text' && m.enabled && m.auto && m.platform!=='form')
+      .map(m=>({...ApplicationKit.validate(m),id:m.id,revision:m.revision}));
+  } catch {
+    return {ok:false,message:'资料库暂不可用，请在资料中心检查后重试。'};
+  }
+  if (!dryRun && (source==='single' || source==='list') &&
+      JSON.stringify(materials)!==JSON.stringify(oldRun.materials||[])) {
+    return {ok:false,message:'文字资料已更改，请重新预览后再投递。'};
+  }
   let pool = null;
   let batchId;
   let completedIds = [];
@@ -235,6 +256,7 @@ async function startRunInternal(options) {
     quick,
     pool,
     batchId: batchId || runId,
+    materials: continuing ? (oldRun.materials || []) : materials,
     completedIds,
     goal: quick && !dryRun && !untilLimit ? Math.min(cfg.quickTarget, pool?.length || cfg.quickTarget) : 0,
     autoFollow: !dryRun && (quick || (cfg.greeting.mode === 'auto' &&

@@ -24,6 +24,27 @@
     return all(document, '.friend-content').filter(row => isTarget(row,task));
   }
 
+  // 复核只记匹配与否，不保存聊天内容、联系人姓名、页面链接或平台标识。
+  function identityEvidence(task, boxes) {
+    const id = /^id:([a-z0-9_~-]{4,100})$/i.exec(task.key || '')?.[1];
+    const sameJob = n => !!id && (n.dataset?.jobId === id || (n.tagName === 'A' &&
+      n.origin === location.origin && n.pathname === '/job_detail/' + id + '.html'));
+    const sameName = n => n.innerText?.length <= 16 && S.sameContact(n.innerText, task.contact);
+    const contacts = boxes.filter(b => all(b, 'span,div,b,strong,a').some(sameName));
+    const linked = contacts.filter(b => [b,...all(b,'a,[data-job-id]')].some(sameJob));
+    const evidence = { contactHits:contacts.length, linkedHits:linked.length };
+    const list = all(document,'.im-list');
+    if (list.length !== 1 || matchingRows(task).length !== 1) return evidence;
+    const bounds=list[0].getBoundingClientRect();
+    const top = all(document,'span,a,div,b,em,strong,h3').filter(n=>{
+      const r=n.getBoundingClientRect();
+      return !n.closest('.im-list,.friend-content,#chat-input,.toolbar-btn') && r.left>=bounds.left-2 &&
+        r.top>=0 && r.top<300 && r.width>0 && r.height<100;
+    });
+    const has = value => top.some(n=>exact(n,value) || compact(n.title)===compact(value));
+    return {...evidence,headerJob:top.some(sameJob),headerCompany:has(task.company),headerRole:has(task.title),headerContact:top.some(sameName)};
+  }
+
   function isTarget(row, task) {
       const parts = [row, ...row.querySelectorAll('span,div,b,strong,a')].filter(visible);
       return parts.some(n => exact(n, task.company)) &&
@@ -354,6 +375,7 @@
       // 仅保留定位失败的环节，不读取或记录其他会话的消息正文。
       const checks = {};
       const selected = !!inspect(request,checks);
+      if (request.audit) Object.assign(checks,identityEvidence(request,boxes));
       respond({loaded:boxes.length,matchingCompany:boxes.filter(x=>compact(x.innerText).includes(compact(request.company))).length,
         matched:matchingRows(request).length,search:!!searchBox(),visible:!document.hidden,
         searchHits:searchHits(request).length,selected,checks,blocked:Boolean(unsafe())});

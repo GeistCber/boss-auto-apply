@@ -1,6 +1,6 @@
 {
   "name": "boss-auto-apply",
-  "version": "2.0.5",
+  "version": "2.1.0",
   "private": true,
   "type": "commonjs",
   "description": "BOSS 直聘本地筛选与自动投递助手：Edge/Chrome 扩展 + 每日定时 + 筛选/去重/安全停止。",
@@ -13,8 +13,11 @@
     "test:e2e": "node tests/e2e.extension.mjs",
     "test:limit": "node tests/e2e.extension.mjs --until-limit",
     "test:profiles": "node tests/e2e.extension.mjs --profiles",
+    "test:studio": "node tests/e2e.extension.mjs --studio",
+    "test:release": "node tests/release.e2e.mjs",
     "test:audit": "node tests/e2e.extension.mjs --audit && node tests/e2e.extension.mjs --audit --retry",
     "pack:extension": "powershell.exe -NoProfile -ExecutionPolicy Bypass -File scripts/pack-extension.ps1",
+    "pack:public": "powershell.exe -NoProfile -ExecutionPolicy Bypass -File scripts/pack-extension.ps1 -Public",
     "task:install": "powershell.exe -NoProfile -ExecutionPolicy Bypass -File scripts/install-task.ps1",
     "task:remove": "powershell.exe -NoProfile -ExecutionPolicy Bypass -File scripts/uninstall-task.ps1"
   },

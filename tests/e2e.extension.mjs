@@ -68,6 +68,18 @@ async function setHiddenDelays(page) {
   await page.waitForTimeout(500);
 }
 
+// 独立离线夹具中的下一组测试：上限记录属于前一天，去重记录和累计数仍保留。
+async function previousDayLimitFixture(panel) {
+  await panel.evaluate(async () => {
+    const {runState} = await chrome.storage.local.get('runState');
+    const prior=new Date();
+    prior.setDate(prior.getDate()-1);
+    if (runState.reason==='platform_limit') runState.finishedAt=prior.getTime();
+    await chrome.storage.local.set({runState, platformLimitDay:BossShared.todayKey(prior)});
+  });
+  await panel.waitForSelector('#startBtn:enabled');
+}
+
 async function main() {
   const context = await chromium.launchPersistentContext(userDataDir, {
     executablePath: EDGE,
@@ -137,6 +149,16 @@ async function main() {
   await panel.goto(`chrome-extension://${extensionId}/popup/popup.html?full=1`, { waitUntil: 'domcontentloaded' });
   await panel.waitForFunction(() => document.getElementById('dailyMax').value !== '', null, { timeout: 15000 });
   await panel.screenshot({ path: path.join(ARTIFACTS, 'panel-initial.png'), fullPage: true });
+
+  if(process.argv.includes('--studio')){
+    const { studioTest }=await import('./studio.e2e.mjs');
+    await studioTest({panel,context,extensionId,ROOT,ARTIFACTS,waitForRunFinish,getStorage});
+    assert.deepEqual(pageErrors,[]);
+    await context.close();
+    fs.rmSync(userDataDir,{recursive:true,force:true});
+    log('STUDIO PASS');
+    return;
+  }
 
   if (process.argv.includes('--profiles')) {
     await panel.click('[data-tab="roles"]');
@@ -259,14 +281,19 @@ async function main() {
     await panel.fill('#searchKeywords','UNLIMITED');
     await panel.click('[data-tab="settings"]');
     await panel.fill('#dailyMax','2');
-    await panel.fill('#minSeconds','1');
-    await panel.fill('#maxSeconds','1');
+    await panel.fill('#minSeconds','4');
+    await panel.fill('#maxSeconds','4');
     await panel.click('#untilLimitBtn');
+    // 启动确认后会自动切到日志。等首条沟通写入再测试恢复，避免点到尚未完成切换的面板。
+    await panel.waitForSelector('#tab-logs.is-active');
+    await panel.waitForFunction(async()=>{
+      const {runState,history}=await chrome.storage.local.get(['runState','history']);
+      return runState.active && runState.counts.applied===1 && history.records.length===1;
+    },null,{timeout:15000});
     await panel.click('[data-tab="settings"]');
     await panel.waitForSelector('#reloadContinue:visible');
     const initial = (await getStorage(panel)).runState;
-    await panel.click('#reloadContinue');
-    await panel.waitForEvent('close',{timeout:30000}).catch(() => {assert.equal(panel.isClosed(),true);});
+    await Promise.all([panel.waitForEvent('close',{timeout:30000}),panel.click('#reloadContinue')]);
     const until = Date.now()+20000;
     let next;
     while (!next && Date.now()<until) {
@@ -323,10 +350,26 @@ async function main() {
     const clickIds = async () => (await readMockLog(context)).filter(r=>r.type==='apply-click').map(r=>r.jobId);
     assert.deepEqual(await clickIds(), ['first','skip','second','third','fourth','experience','fifth','sixth','quota']);
     assert.equal(capped.mismatchRestart,1);
+    assert.equal((await getStorage(panel)).platformLimitDay,S.todayKey(new Date()));
+    await panel.reload();
+    await panel.waitForSelector('#dryBtn:enabled');
+    assert.equal(await panel.isDisabled(start),true);
+    assert.equal(await panel.isDisabled('#startBtn'),true);
+    const retry=()=>panel.evaluate(()=>chrome.runtime.sendMessage({type:'START_UNTIL_LIMIT'}));
+    assert.equal((await retry()).code,'DAILY_LIMIT');
+    await panel.click(filterTab);
+    await panel.fill('#searchKeywords','ALLSEEN');
+    await panel.click('#dryBtn');
+    const readOnly=await waitForRunFinish(panel,capped.startedAt,true,22000);
+    assert.equal(readOnly.counts.applied,0);
+    assert.equal((await retry()).code,'DAILY_LIMIT');
+    assert.equal((await clickIds()).length,9);
+    assert.equal((await getStorage(panel)).history.records.length,6);
+    await previousDayLimitFixture(panel);
     await panel.click(filterTab);
     await panel.fill('#searchKeywords', 'ALLSEEN');
     await panel.click(start);
-    const empty = await waitForRunFinish(panel, capped.startedAt, false, 22000);
+    const empty = await waitForRunFinish(panel, readOnly.startedAt, false, 22000);
     log('exhausted', empty.reason, empty.counts);
     assert.equal(empty.reason, 'search_exhausted');
     assert.equal(empty.counts.skipped, 2);
@@ -776,6 +819,7 @@ async function main() {
   assert.equal(mockLog.some((entry) => entry.type === 'stay' && entry.jobId === 'limit-001'), false);
 
   // 6) Windows 后备启动入口：未到时间不启动；到点后由内容脚本请求后台启动。
+  await previousDayLimitFixture(panel);
   await panel.evaluate(async () => {
     const stored = await chrome.storage.local.get('config');
     stored.config.enabled = true;
@@ -787,7 +831,8 @@ async function main() {
   });
   const earlyPage = await context.newPage();
   await earlyPage.goto('https://www.zhipin.com/web/geek/jobs?bossAutoApply=1', { waitUntil: 'domcontentloaded' });
-  await earlyPage.waitForTimeout(650);
+  await earlyPage.waitForURL(url=>url.pathname==='/web/geek/jobs' && !url.searchParams.has('bossAutoApply'),
+    {timeout:10000,waitUntil:'domcontentloaded'});
   stored = await getStorage(panel);
   assert.equal(stored.runState.active, false, '未到设定时间时，后备入口不应提前启动');
   assert.equal(new URL(earlyPage.url()).searchParams.has('bossAutoApply'), false, '未到时间时应清理触发参数');
@@ -809,6 +854,7 @@ async function main() {
   stored = await getStorage(panel);
   assert.equal(stored.scheduleState.lastAttemptDate, today);
   if (!triggerPage.isClosed()) await triggerPage.close();
+  await previousDayLimitFixture(panel);
 
   // 7) 停止任务接口：构造一个直接运行的 dry-run 任务后马上停止，验证停止请求被接收。
   await panel.locator('.tab[data-tab="filters"]').click();

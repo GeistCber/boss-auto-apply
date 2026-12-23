@@ -14,6 +14,7 @@
     runState: 'runState',
     history: 'history',
     scheduleState: 'scheduleState',
+    platformLimitDay: 'platformLimitDay',
     meta: 'meta',
   });
 
@@ -693,6 +694,14 @@
     return (Number(daily.applied) || 0) + (Number(daily.quotaOffset) || 0) + (daily.reservations?.length || 0);
   }
 
+  // 平台已明确返回上限时，不用本地成功数推断还可投几份。
+  function platformBlocked(day, run, now = new Date()) {
+    const today = todayKey(now);
+    if (day === today) return true;
+    return Boolean(run && !run.active && !run.dryRun && run.reason === 'platform_limit' &&
+      run.finishedAt > 0 && todayKey(new Date(run.finishedAt)) === today);
+  }
+
   function reconcileQuota(daily, notice) {
     daily.quotaOffset = Math.max(daily.quotaOffset || 0, 150 - notice.remaining - daily.applied);
     delete daily.reservations;
@@ -1020,6 +1029,7 @@
     nextOccurrence,
     freshDaily,
     quotaUsed,
+    platformBlocked,
     reserveTimeout,
     parseQuotaNotice,
     reconcileQuota,

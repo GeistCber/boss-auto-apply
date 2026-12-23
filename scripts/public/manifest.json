@@ -1,0 +1,75 @@
+{
+  "manifest_version": 3,
+  "name": "投递工作台 · 职业与资料",
+  "short_name": "投递工作台",
+  "version": "2.1.0",
+  "description": "管理职业方案、文字和作品附件，支持 BOSS 直聘后台沟通及按次授权的企业招聘表单辅助填写。",
+  "minimum_chrome_version": "109",
+  "permissions": [
+    "storage",
+    "alarms",
+    "tabs",
+    "notifications",
+    "activeTab",
+    "scripting"
+  ],
+  "host_permissions": [
+    "https://www.zhipin.com/*",
+    "https://*.zhipin.com/*"
+  ],
+  "background": {
+    "service_worker": "background.js"
+  },
+  "action": {
+    "default_title": "投递工作台",
+    "default_popup": "popup/popup.html",
+    "default_icon": {
+      "16": "icons/icon16.png",
+      "32": "icons/icon32.png",
+      "48": "icons/icon48.png",
+      "128": "icons/icon128.png"
+    }
+  },
+  "icons": {
+    "16": "icons/icon16.png",
+    "32": "icons/icon32.png",
+    "48": "icons/icon48.png",
+    "128": "icons/icon128.png"
+  },
+  "options_ui": {
+    "page": "popup/popup.html?full=1",
+    "open_in_tab": true
+  },
+  "content_scripts": [
+    {
+      "matches": [
+        "https://www.zhipin.com/web/geek/chat*"
+      ],
+      "js": [
+        "lib/edition.js",
+        "lib/profiles.js",
+        "lib/shared.js",
+        "content/chat.js"
+      ],
+      "run_at": "document_idle",
+      "all_frames": true
+    },
+    {
+      "matches": [
+        "https://www.zhipin.com/web/geek/job*",
+        "https://www.zhipin.com/web/geek/jobs*",
+        "https://www.zhipin.com/web/geek/job-recommend*"
+      ],
+      "js": [
+        "lib/edition.js",
+        "lib/profiles.js",
+        "lib/shared.js",
+        "lib/materials.js",
+        "content/content.js"
+      ],
+      "run_at": "document_idle",
+      "all_frames": true,
+      "match_about_blank": true
+    }
+  ]
+}

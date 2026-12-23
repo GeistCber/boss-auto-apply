@@ -6,6 +6,16 @@ window.BossRoleEditor = ({ state, saveConfig, switchTab }) => {
     avoid:'roleAvoid', body:'roleBody', short:'roleShort', closing:'roleClosing', resume:'roleResume'};
   const lists = ['queries','keywords','must','avoid'];
   const templates = P.defaults();
+  const starters=[
+    ['产品经理','产品助理，产品经理','产品经理，产品助理，原型设计，需求分析，Axure','产品方向及当前迭代重点'],
+    ['视觉设计','视觉设计师，UI设计师','视觉设计，UI设计，交互设计，Figma，平面设计','设计方向和作品集要求'],
+    ['新媒体运营','内容运营，新媒体运营','新媒体运营，内容运营，短视频运营，社媒运营','主运营平台和内容方向'],
+    ['数据分析','数据分析师，商业分析','数据分析，商业分析，数据可视化，Power BI，Tableau','主要分析场景和数据工具'],
+    ['财务会计','财务助理，会计','财务助理，会计，成本核算，应收应付','团队分工与日常核算工作'],
+    ['人力资源','人事助理，招聘专员','招聘专员，人力资源，人事助理，人才招聘','重点招聘方向和团队分工'],
+    ['Java 后端','Java开发，Java后端','Java，Spring Boot，Spring Cloud，MyBatis','技术栈和服务端项目方向'],
+    ['机械设计','机械设计师，结构工程师','机械设计，结构工程师，SolidWorks，模具设计','主要产品和制图要求'],
+  ];
   let saved, editing, dirty = false, armed = '', saving = false, conflict = null;
   const warn = (message, error = false) => {
     $('roleStatus').textContent = message;
@@ -117,11 +127,23 @@ window.BossRoleEditor = ({ state, saveConfig, switchTab }) => {
       open(saved.items.find(r=>r.id===saved.selected) || saved.items[0]);
     });
     $('editRoles').addEventListener('click',()=>switchTab('roles'));
+    $('rolePreset').append(...starters.map(([label],i)=>new Option(label,String(i))));
+    $('rolePreset').addEventListener('change',e=>{
+      const index=e.target.value;
+      e.target.value='';
+      if(index==='' || !canLeave())return;
+      const [label,queries,keywords,focus]=starters[index];
+      open({id:crypto.randomUUID(),enabled:true,label,queries:P.split(queries),keywords:P.split(keywords),
+        body:'您好，我对贵公司的'+label+'岗位感兴趣，方便了解一下'+focus+'吗？'});
+      dirty=true;
+      warn('模板草稿尚未保存。请按个人经历编辑，保存后在筛选条件中选用。');
+    });
     $('newRole').addEventListener('click',()=>{
       if(!canLeave()) return;
       open({id:crypto.randomUUID(),enabled:true}); dirty=true; $('roleName').focus();
     });
     $('tab-roles').addEventListener('input',e=>{
+      if (e.target.id==='rolePreset') return;
       if (!e.target.id.startsWith('sample')) {dirty=true; armed='';warn('草稿尚未保存');}
       preview();
     });

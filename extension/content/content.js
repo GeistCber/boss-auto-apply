@@ -317,7 +317,11 @@
     mutator(run);
     run.heartbeatAt = Date.now();
     if (run.logs.length > S.MAX_LOGS) run.logs.splice(0, run.logs.length - S.MAX_LOGS);
-    await chrome.storage.local.set({ [K.runState]: run });
+    const changes = { [K.runState]: run };
+    if (!run.active && !run.dryRun && run.reason === 'platform_limit') {
+      changes[K.platformLimitDay] = S.todayKey(new Date(run.finishedAt));
+    }
+    await chrome.storage.local.set(changes);
     runLocal = run;
     if (run.stopRequested) stopping = true;
     return run;
@@ -397,6 +401,7 @@
   async function processCurrentQuery(initialRun) {
     const storedConfig = await chrome.storage.local.get(K.config);
     const cfg = S.normalizeConfig(initialRun.configSnapshot || storedConfig[K.config]);
+    cfg.roleBook.materials = initialRun.materials || [];
     const target = initialRun.queue[initialRun.queueIndex];
     const restricted = initialRun.source === 'list';
     const allowed = restricted ? initialRun.pool?.filter(row =>
@@ -642,7 +647,8 @@
     run.candidates ||= [];
     run.candidates.push({ jobId: info.jobId, searchUrl: run.queue[run.queueIndex].url,
       title: info.title, company: info.company, area: info.area,
-      experience: info.experience, education: info.education, skills: info.tags, direction: greeting.label });
+      experience: info.experience, education: info.education, skills: info.tags, direction: greeting.label,
+      material: greeting.material });
     if (run.candidates.length > 200) run.candidates.shift();
   }
 
@@ -739,6 +745,7 @@
         configuredResume: resume,
         resumeStatus,
         greetingLabel: greeting?.label || '',
+        material: greeting?.material,
         greetingText: greeting?.text || '',
         greetingStatus,
         ...(runLocal.autoFollow && job.contact && greeting && job.jobId ? {
@@ -908,6 +915,11 @@
     }
 
     const greeting = picked.greeting || S.chooseGreeting(job, cfg.greeting.includeClosing, Infinity, cfg.roleBook);
+    if (cfg.roleBook.materials.length && !greeting) {
+      await recordSkipped(job,key,'岗位或文字资料不唯一，未发起沟通');
+      return {applied:false};
+    }
+    if (greeting?.resume) evaluation.profile = {...evaluation.profile,resumeName:greeting.resume};
     const delivery = { greeting, filled: false, resume: '' };
     const entry = inspectGreeting(getDetailContainer(), job, cfg);
     if (cfg.greeting.mode === 'strict' && !entry.field) {

@@ -6,7 +6,7 @@ const vm = require('node:vm');
 const S = require('../extension/lib/shared.js');
 const script = fs.readFileSync(require.resolve('../extension/lib/watchdog.js'), 'utf8');
 
-function fixture() {
+function fixture(focused=false) {
   const url = 'https://www.zhipin.com/web/geek/jobs?query=Qt&city=101210100';
   const run = {
     active:true, source:'until_limit', tabId:40, runId:'test', queueIndex:0,
@@ -25,7 +25,7 @@ function fixture() {
   const reloads = [];
   const chrome = {
     storage:{local:area(data),session:area(session)},
-    windows:{get:async()=>({state:'minimized',focused:false})},
+    windows:{get:async()=>({state:focused?'normal':'minimized',focused})},
     tabs:{
       onUpdated:{addListener(){}},
       get:async id=>structuredClone(pages.get(id)),
@@ -134,6 +134,26 @@ test('冻结消息页仅在没有进行中的提交时替换',async()=>{
   assert.equal(f.session.followTabId,50);
   assert.equal(f.pages.get(50).url,'https://www.zhipin.com/web/geek/chat');
   assert.equal(f.pages.has(41),false);
+});
+
+test('窗口在前台时仅恢复本任务同窗口的非活动消息页，不切换当前页',async()=>{
+  for (const scenario of ['background','foreground','moved','legacy','pending']) {
+    const f=fixture(true);
+    Object.assign(f.run,{active:false,reason:'platform_limit',autoFollow:true});
+    if(scenario!=='legacy') f.run.windowId=11;
+    f.session.followTabId=41;
+    const tab={...f.original,id:41,url:'https://www.zhipin.com/web/geek/chat',
+      windowId:scenario==='moved'?12:11,active:scenario==='foreground'};
+    if(scenario==='pending') tab.pendingUrl='https://www.zhipin.com/';
+    f.pages.set(41,tab);
+    f.pages.set(42,{id:42,active:true,windowId:11,url:'about:blank'});
+    f.data.history.records.push({follow:{state:'queued'}});
+    await f.check();
+    assert.equal(f.session.followTabId,scenario==='background'?50:41);
+    assert.equal(f.pages.get(42).active,true);
+    assert.equal(f.data.runState.active,false);
+    assert.deepEqual(f.reloads,[]);
+  }
 });
 
 test('当天投满后仅恢复已开启跟进的专用消息页，不重启搜索或绕过验证',async()=>{

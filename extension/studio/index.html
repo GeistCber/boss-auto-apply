@@ -1,0 +1,101 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+  <title>投递工作台 · 资料与平台</title><link rel="stylesheet" href="studio.css">
+</head>
+<body>
+  <aside>
+    <header><img src="../icons/icon48.png" width="40" height="40" alt=""><div>投递工作台<small>APPLY STUDIO</small></div></header>
+    <nav aria-label="工作区">
+      <button data-view="library" aria-current="page"><svg viewBox="0 0 24 24"><path d="M3 6h7l2 2h9v11H3zM3 11h18"/></svg>资料库 <b id="total">0</b></button>
+      <button data-view="matcher"><svg viewBox="0 0 24 24"><path d="M3 7h6m5 0h7M3 17h11m5 0h2"/><circle cx="11" cy="7" r="2.5"/><circle cx="16" cy="17" r="2.5"/></svg>匹配预览</button>
+      <button data-view="channels"><svg viewBox="0 0 24 24"><path d="M5 3h14v7H5zM3 17h6v4H3zM15 17h6v4h-6zM6 17v-4h12v4m-6-7v3"/></svg>平台接入</button>
+    </nav>
+    <div class="sideNote"><strong>本机资料</strong><p id="usage"></p><meter id="meter" min="0" max="62914560"></meter>
+      <div class="actions"><button id="backup">导出备份</button><button id="restore">导入</button></div>
+      <input hidden id="archive" type="file" accept=".json">
+    </div>
+    <a href="../popup/popup.html?full=1" id="back">← 返回投递面板</a>
+  </aside>
+  <main>
+    <div class="crumb"><span>工作台　/　资料与平台</span><span class="pill">仅本机存储</span></div>
+    <section id="library">
+      <div class="heading"><div><h1>投递资料库</h1><p>为不同职业准备自荐信、作品图与项目包。</p></div><button class="primary" id="new">＋ 新建资料</button></div>
+      <div class="summary" id="summary"></div>
+      <div class="tools">
+        <input type="search" id="query" placeholder="搜索名称、职业或关键词" aria-label="搜索资料">
+        <select id="roleFilter" aria-label="按职业筛选"></select>
+        <select id="kindFilter" aria-label="按类型筛选"><option value="">全部类型</option><option value="text">文字</option><option value="image">图片</option><option value="zip">ZIP</option></select>
+      </div>
+      <div class="box">
+        <div class="listHead"><span>资料名称</span><span>职业与匹配词</span><span>平台</span><span>状态</span><span>操作</span></div>
+        <div id="list"></div>
+        <div class="empty" id="empty"><div class="folder">＋</div><h2 id="emptyTitle">准备你的第一份资料</h2>
+          <p id="emptyText">已有岗位话术继续生效。添加资料后，可以先试算再启用。</p><button id="first" class="primary">选择资料类型</button></div>
+      </div>
+      <div class="foot"><span id="listCount"></span><button class="link" data-open="matcher">用真实职位名试算 →</button></div>
+    </section>
+    <section hidden id="matcher">
+      <div class="heading"><div><h1>匹配预览</h1><p>只在本机比对。可在此检查职业、话术、简历与关联作品。</p></div></div>
+      <div class="columns">
+        <div class="box pane">
+          <h2>职位信息</h2>
+          <label>投递平台<select id="platform"><option value="boss">BOSS 直聘</option><option value="form">企业招聘表单</option></select></label>
+          <label>职位名称<input id="job" placeholder="如 产品设计师" maxlength="200"></label>
+          <label>技能标签<textarea rows="3" id="tags" placeholder="如 Figma，交互，原型"></textarea></label>
+          <label>岗位方案<select id="scope"></select></label>
+          <p>职位名优先于技能。资料按优先级、职业、平台、命中词排序。并列时不代选。</p>
+          <button class="link" data-open="library">管理资料 →</button>
+        </div>
+        <div class="stack">
+          <div class="result" aria-live="polite"><small>当前匹配</small><h2 id="role"></h2><p id="why"></p></div>
+          <div class="box pane"><h2>建议资料</h2><div id="picks"></div><p id="info"></p></div>
+          <div class="box pane" id="letter"><h2>实际话术预览</h2><p class="copy" id="message"></p><small id="resume"></small></div>
+          <div class="box pane" id="formTools" hidden>
+            <h2>填入招聘表单</h2><p id="site"></p><button id="scan">识别当前表单</button>
+            <div id="maps"></div><button class="primary" id="fill" disabled>核对后填入</button>
+            <p>填入后网站可能立即上传文件。请在原网页核实并自行提交。</p>
+          </div>
+        </div>
+      </div>
+    </section>
+    <section hidden id="channels">
+      <div class="heading"><div><h1>平台接入</h1><p>按网站能提供的功能选择投递方式。</p></div></div>
+      <div id="adapters" class="columns"></div>
+      <div class="box pane help"><h2>在企业官网使用</h2>
+        <ol><li>打开招聘申请页面，点击浏览器工具栏的扩展图标，再点「资料与平台」。</li>
+        <li>在匹配预览中选择企业招聘表单，识别页面后核对职位名、网站和资料。</li>
+        <li>为需要的文件和文字选择对应的空字段，确认填入，在原网站完成提交。</li></ol>
+        <p>只支持同源 HTTPS 标准表单。无法识别的组件、跨域表单、已填字段、验证码或账号信息均不代填。可手动下载匹配资料。</p>
+      </div>
+      <div class="box pane help"><h2>你的数据</h2><p>资料只保存在当前浏览器配置中。请妥善保管明文备份，卸载前先导出。导入不会覆盖现有资料，导入项默认停用。导出不包含求职会话、登录信息或职业方案。</p></div>
+    </section>
+  </main>
+  <dialog id="editor" aria-labelledby="editorTitle">
+    <form id="edit">
+      <div class="line"><h2 id="editorTitle">新建资料</h2><button type="button" class="close" aria-label="关闭">×</button></div>
+      <div class="pair"><label>资料类型<select id="kind"><option value="text">文字</option><option value="image">图片</option><option value="zip">ZIP</option></select></label>
+      <label>资料名称<input id="name" required maxlength="64" placeholder="如 产品设计作品集"></label></div>
+      <div id="textField"><label>文字正文<textarea rows="5" id="body" maxlength="1500" placeholder="完整自荐信，不会追加原话术"></textarea></label>
+        <button type="button" class="link" id="readTxt">导入 UTF-8 文本</button>
+        <input hidden type="file" id="txt" accept=".txt,text/plain">
+      </div>
+      <label id="fileField" hidden>选择文件<input type="file" id="file"><small id="fileNote"></small></label>
+      <div id="imagePreview"></div>
+      <div class="pair"><label>适用职业<select id="assign"></select></label>
+        <label>适用平台<select id="channel"><option value="all">全部平台</option><option value="boss">BOSS 直聘</option><option value="form">企业招聘表单</option></select></label></div>
+      <label>匹配词 · 至少命中一个<input id="words" required placeholder="可用逗号分隔，如 设计，Figma"></label>
+      <div class="pair"><label>排除词<input id="exclude" placeholder="命中任一即排除"></label>
+      <label>优先级 · 数值越大越优先<input id="priority" type="number" min="0" max="99" required value="10"></label></div>
+      <label class="check"><input type="checkbox" id="enabled" checked>启用资料匹配</label>
+      <label class="check" id="autoLine"><input type="checkbox" id="auto">在 BOSS 下次新任务中用此文字替换原交流词</label>
+      <p id="notice"></p><p id="error" role="alert"></p>
+      <div class="line"><button type="button" id="delete">删除</button><span></span><button type="button" class="close">取消</button><button class="primary" id="save">保存资料</button></div>
+    </form>
+  </dialog>
+  <div id="status" role="status" aria-live="polite" hidden></div>
+  <script src="../lib/edition.js"></script><script src="../lib/profiles.js"></script><script src="../lib/shared.js"></script>
+  <script src="../lib/materials.js"></script><script src="../lib/vault.js"></script>
+  <script src="form.js"></script><script src="studio.js"></script>
+</body></html>

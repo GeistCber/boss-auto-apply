@@ -2,11 +2,11 @@
   "manifest_version": 3,
   "name": "BOSS 自动投递助手",
   "short_name": "BOSS 自动投递",
-  "version": "2.0.5",
+  "version": "2.1.0",
   "key": "MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEAr3zXkrJqkMmRq3QraLFRGvgxKs51syDd/IOnDOOsHBHSfu06+9Utqf2kXAUuO0+0WWfvXvHr5RdAPOXN40VpXRa6QNjynsJBhaYPRzBGStZCTDvDSRWVO9zzNJWm/dcNbJ889WEbRHK1Zu+sFQ6d46ACmpn4p/AVawTBan1rGiGKsXxPqSzGp6TQqoFO7EQOzVorMp7qvcl52DHVelm7Nc0/tM5DyAVQ18nxsqa+E7+LxFMJVzc2hDX6ksVuxcEdGmeB3I/OXrKL8rhI1m6p3BxPB2XdtDlGIUsCviVQ8V18MNmvUwfzT06zYhPvTPpx3gs6DPHlyiec1WlK5EhMcwIDAQAB",
-  "description": "按简历标签、岗位内容和地址筛选 BOSS 直聘职位，自动发起沟通并支持每日定时、去重与安全停止。",
+  "description": "管理职业方案、文字和作品附件，支持 BOSS 直聘后台沟通及按次授权的企业招聘表单辅助填写。",
   "minimum_chrome_version": "109",
-  "permissions": ["storage", "alarms", "tabs", "notifications"],
+  "permissions": ["storage", "alarms", "tabs", "notifications", "activeTab", "scripting"],
   "host_permissions": ["https://www.zhipin.com/*", "https://*.zhipin.com/*"],
   "background": {
     "service_worker": "background.js"
@@ -34,7 +34,7 @@
   "content_scripts": [
     {
       "matches": ["https://www.zhipin.com/web/geek/chat*"],
-      "js": ["lib/profiles.js", "lib/shared.js", "content/chat.js"],
+      "js": ["lib/edition.js", "lib/profiles.js", "lib/shared.js", "content/chat.js"],
       "run_at": "document_idle",
       "all_frames": true
     },
@@ -44,7 +44,7 @@
         "https://www.zhipin.com/web/geek/jobs*",
         "https://www.zhipin.com/web/geek/job-recommend*"
       ],
-      "js": ["lib/profiles.js", "lib/shared.js", "content/content.js"],
+      "js": ["lib/edition.js", "lib/profiles.js", "lib/shared.js", "lib/materials.js", "content/content.js"],
       "run_at": "document_idle",
       "all_frames": true,
       "match_about_blank": true

@@ -3,6 +3,16 @@ const test = require('node:test');
 const assert = require('node:assert/strict');
 const S = require('../extension/lib/shared.js');
 
+test('平台限额与成功数独立，识别旧版停止状态、跨日失效、试运行不消耗额度',()=>{
+  const day=new Date(2026,11,24,22,30);
+  const stopped={active:false,dryRun:false,reason:'platform_limit',finishedAt:day.getTime(),counts:{applied:149}};
+  assert.equal(S.platformBlocked(undefined,stopped,day),true);
+  assert.equal(S.platformBlocked(undefined,{...stopped,dryRun:true},day),false);
+  assert.equal(S.platformBlocked(undefined,{...stopped,reason:'consecutive_failures'},day),false);
+  assert.equal(S.platformBlocked(S.todayKey(day),S.emptyRunState(),day),true);
+  assert.equal(S.platformBlocked(S.todayKey(day),stopped,new Date(2026,11,25,0,1)),false);
+});
+
 test('结果不明仅预留一个名额，重复续接不累加，余额校准后保留去重',()=>{
   const now=Date.now(), today=S.todayKey(new Date(now));
   const run={source:'until_limit',reason:'unconfirmed',message:'点击“立即沟通”后未收到 BOSS 的成功反馈，可能页面较慢或按钮未生效',startedAt:now-30000,finishedAt:now};

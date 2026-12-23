@@ -15,8 +15,13 @@
     if (!Number.isInteger(id)) return;
     const old = await chrome.tabs.get(id).catch(() => null);
     if (!suspended(old) || old.active || old.pendingUrl || old.url !== 'https://www.zhipin.com/web/geek/chat') return;
-    const win = await chrome.windows.get(old.windowId);
-    if (win.state !== 'minimized' || win.focused) return;
+    // 有任务窗口编号时只核对专用标签是否在后台，用户可正常使用窗口里的其他标签。
+    if (Number.isInteger(run.windowId)) {
+      if (old.windowId !== run.windowId) return;
+    } else {
+      const win = await chrome.windows.get(old.windowId);
+      if (win.state !== 'minimized' || win.focused) return;
+    }
     const { history } = await chrome.storage.local.get('history');
     const available = h => h?.records?.some(S.followActive) && !h.records.some(r =>
       r.follow?.state === 'checking' && Date.now() - r.follow.checkedAt < 30000);
@@ -24,17 +29,22 @@
     const next = await chrome.tabs.create({ windowId: old.windowId, url:'about:blank', active:false });
     const prev = await chrome.tabs.get(id).catch(() => null);
     const latest = await read();
-    if (!canRecoverChat(latest) || latest.runId !== run.runId || !available((await chrome.storage.local.get('history')).history) ||
-        !suspended(prev) || prev.active || prev.pendingUrl || prev.url !== old.url ||
+    if (!canRecoverChat(latest) || latest.runId !== run.runId || latest.windowId !== run.windowId ||
+        !available((await chrome.storage.local.get('history')).history) ||
+        !suspended(prev) || prev.active || prev.windowId !== old.windowId || prev.pendingUrl || prev.url !== old.url ||
         (await chrome.storage.session.get('followTabId')).followTabId !== id) {
       const empty = await chrome.tabs.get(next.id).catch(()=>null);
       if (empty && !empty.active && empty.url === 'about:blank') await chrome.tabs.remove(next.id);
       return;
     }
-    await chrome.storage.session.set({ followTabId: next.id });
+    const empty = await chrome.tabs.get(next.id).catch(()=>null);
+    if (!empty || empty.active || empty.windowId !== old.windowId || empty.url !== 'about:blank' ||
+        (empty.pendingUrl && empty.pendingUrl !== 'about:blank')) return;
     await chrome.tabs.update(next.id,{url:old.url,active:false,autoDiscardable:false});
+    await chrome.storage.session.set({ followTabId: next.id });
     const unused = await chrome.tabs.get(id).catch(()=>null);
-    if (suspended(unused) && !unused.active && !unused.pendingUrl && unused.url === old.url) await chrome.tabs.remove(id);
+    if (suspended(unused) && !unused.active && !unused.pendingUrl && unused.url === old.url &&
+        unused.windowId === old.windowId) await chrome.tabs.remove(id);
   }
   const eligible = r => r?.active && !r.stopRequested && !r.dryRun && r.source === 'until_limit' &&
     S.todayKey(new Date(r.startedAt)) === S.todayKey(new Date()) && Date.now() - r.heartbeatAt > 15000;
