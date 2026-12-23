@@ -1,0 +1,11 @@
+node_modules/
+logs/
+开发工具/tests/artifacts/
+dist/
+*.tmp
+prompt.md
+docs/prompt-journal/
+.env
+.env.*
+*.pem
+*.key
