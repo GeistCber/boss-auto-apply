@@ -1,0 +1,315 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>BOSS 自动投递助手</title>
+  <link rel="stylesheet" href="popup.css">
+</head>
+<body>
+  <div id="app">
+    <header class="topbar">
+      <div class="brand">
+        <img src="../icons/icon48.png" alt="" class="brand-logo">
+        <div class="brand-copy">
+          <h1>BOSS 自动投递</h1>
+          <p>只投符合条件的职位</p>
+        </div>
+      </div>
+      <div class="top-actions">
+        <span id="runBadge" class="badge badge-idle">空闲</span>
+        <button id="openFull" class="icon-btn" type="button" title="在新标签页打开大面板" aria-label="在新标签页打开大面板">⤢</button>
+      </div>
+    </header>
+
+    <main class="layout">
+      <section class="hero">
+        <div class="hero-top">
+          <div>
+            <div class="eyebrow">今日已建立沟通</div>
+            <div class="today-line"><strong id="todayApplied">0</strong><span>/ <span id="todayTarget">150</span> 次</span></div>
+          </div>
+          <div class="next-run">
+            <span>下次自动运行</span>
+            <strong id="nextRun">未开启</strong>
+          </div>
+        </div>
+        <div class="progress" aria-hidden="true"><div id="progressBar" class="progress-fill"></div></div>
+        <div class="hero-stats">
+          <div><span>今日匹配</span><b id="todayMatched">0</b></div>
+          <div><span>今日跳过</span><b id="todaySkipped">0</b></div>
+          <div><span>今日失败</span><b id="todayFailed">0</b></div>
+        </div>
+        <div class="run-panel">
+          <div class="run-head"><span id="runDot" class="dot"></span><span id="runMessage">等待开始</span></div>
+          <div id="runCounts" class="run-counts"></div>
+        </div>
+        <div class="hero-actions">
+          <button id="startBtn" type="button" class="btn btn-primary">开始投递</button>
+          <button id="dryBtn" type="button" class="btn btn-soft">仅试运行</button>
+          <button id="stopBtn" type="button" class="btn btn-danger" hidden>停止任务</button>
+        </div>
+        <p id="feedback" class="feedback" role="status" aria-live="polite"></p>
+      </section>
+
+      <nav class="tabs" role="tablist" aria-label="设置分类">
+        <button class="tab is-active" type="button" role="tab" data-tab="filters" aria-selected="true">筛选条件</button>
+        <button class="tab" type="button" role="tab" data-tab="settings" aria-selected="false">运行设置</button>
+        <button class="tab" type="button" role="tab" data-tab="logs" aria-selected="false">运行日志 <span id="logCount" class="count">0</span></button>
+      </nav>
+
+      <div class="panel-wrap">
+        <section id="tab-filters" class="tab-panel is-active" role="tabpanel">
+          <div class="card">
+            <div class="card-head">
+              <h2>搜索城市与关键词</h2>
+              <span class="card-note">决定 BOSS 上搜什么、搜哪里</span>
+            </div>
+            <div class="field">
+              <label for="citySelect">城市</label>
+              <div class="inline-3">
+                <select id="citySelect"></select>
+                <input id="cityCodeInput" type="text" inputmode="numeric" placeholder="BOSS 城市编码" aria-label="BOSS 城市编码">
+              </div>
+              <input id="customCityInput" type="text" class="top-gap hidden" placeholder="填写城市名称（如：温州）" aria-label="自定义城市名称">
+              <input id="extraCities" type="text" class="top-gap" placeholder="额外同时投递的城市（可选），如：苏州, 上海" aria-label="额外同时投递的城市">
+              <p class="hint">城市编码一般会自动带出；选“自定义城市”时请填写 BOSS 地址栏里的城市编码。额外城市用逗号分隔，将和上面的主城市一起按顺序搜索。</p>
+            </div>
+            <div class="field">
+              <label for="searchKeywords">搜索关键词</label>
+              <textarea id="searchKeywords" rows="2" placeholder="留空则自动取简历标签、岗位标签和内容关键词，最多取 8 个"></textarea>
+              <p class="hint">每个关键词会单独搜索一轮。多个关键词用逗号或换行分隔。</p>
+            </div>
+          </div>
+
+          <div class="card">
+            <div class="card-head">
+              <h2>地址筛选</h2>
+              <span class="card-note">匹配职位卡片区域 + 详情工作地址</span>
+            </div>
+            <div class="grid-2">
+              <div class="field">
+                <label for="districts">包含区域 / 商圈</label>
+                <input id="districts" type="text" placeholder="如：西湖区, 滨江区, 三墩">
+              </div>
+              <div class="field">
+                <label for="excludeDistricts">排除区域 / 商圈</label>
+                <input id="excludeDistricts" type="text" placeholder="如：萧山区, 余杭区">
+              </div>
+              <div class="field">
+                <label for="addressInclude">包含地址 / 地标</label>
+                <input id="addressInclude" type="text" placeholder="如：文三路, 未来科技城">
+              </div>
+              <div class="field">
+                <label for="addressExclude">排除地址 / 地标</label>
+                <input id="addressExclude" type="text" placeholder="如：临平, 下沙">
+              </div>
+            </div>
+            <p class="hint">填了“包含区域 / 商圈”时，职位地点必须至少命中一个；其余留空表示不限制。</p>
+          </div>
+
+          <div class="card">
+            <div class="card-head">
+              <h2>岗位标签筛选</h2>
+              <label class="mini-select">命中方式
+                <select id="tagsMode">
+                  <option value="any">任一命中</option>
+                  <option value="all">全部命中</option>
+                </select>
+              </label>
+            </div>
+            <div class="field">
+              <label for="tagsInclude">包含岗位标签 / 职位名</label>
+              <input id="tagsInclude" type="text" placeholder="如：CAD, 机械制图, SolidWorks">
+              <div id="tagChips" class="chips" aria-label="常用岗位标签"></div>
+              <p class="hint">点击常用标签可快速加入或移出“包含”。排除词请在下方填写。</p>
+            </div>
+            <div class="field">
+              <label for="tagsExclude">排除岗位标签 / 职位名</label>
+              <input id="tagsExclude" type="text" placeholder="如：销售, 客服, 保险, 电话销售">
+            </div>
+          </div>
+
+          <div class="card">
+            <div class="card-head">
+              <h2>岗位内容筛选</h2>
+              <label class="mini-select">命中方式
+                <select id="contentMode">
+                  <option value="any">任一命中</option>
+                  <option value="all">全部命中</option>
+                </select>
+              </label>
+            </div>
+            <div class="field">
+              <label for="contentInclude">职位描述包含关键词</label>
+              <input id="contentInclude" type="text" placeholder="如：制图, 三维建模, 机械设计">
+              <p class="hint">会读取右侧岗位详情的职位描述；仅看列表、不点开详情不会判断这一项。</p>
+            </div>
+            <div class="field">
+              <label for="contentExclude">职位描述排除关键词</label>
+              <input id="contentExclude" type="text" placeholder="如：电话销售, 陌拜, 保险代理, 需自备客户">
+            </div>
+          </div>
+
+          <div class="card">
+            <div class="card-head">
+              <h2>简历标签与投递简历</h2>
+              <button id="addResumeRule" type="button" class="btn btn-tiny">＋ 添加方案</button>
+            </div>
+            <p class="intro">每组方案是一句规则：岗位标题、标签或描述命中任一“简历标签”时，投递时优先选择右侧对应的 BOSS 简历名称。</p>
+            <div id="resumeRules" class="resume-rules"></div>
+            <div class="field">
+              <label for="fallbackResumeName">兜底简历名称</label>
+              <input id="fallbackResumeName" type="text" placeholder="未命中任何简历标签，或未填写对应简历名称时使用">
+            </div>
+            <label class="check-row">
+              <input id="requireResumeMatch" type="checkbox">
+              <span>岗位未命中任何简历标签时直接跳过</span>
+            </label>
+            <label class="check-row">
+              <input id="useNewestResume" type="checkbox">
+              <span>没填简历名称时，选择简历弹窗里的第一份（最新）简历</span>
+            </label>
+            <div class="suggest-wrap">
+              <span class="hint">常用简历标签（点选追加到最后一组）：</span>
+              <div id="resumeChips" class="chips"></div>
+            </div>
+            <p class="hint">如果 BOSS 在点击“立即沟通”后弹出“选择简历”，脚本会按这里填写的简历名称选择并确认；找不到指定简历会安全停止。</p>
+          </div>
+        </section>
+
+        <section id="tab-settings" class="tab-panel" role="tabpanel">
+          <div class="card">
+            <div class="card-head"><h2>岗位交流词</h2><span class="card-note">AI · Qt / OCCT · AutoCAD</span></div>
+            <div class="field">
+              <label for="greetingMode">首次沟通方式</label>
+              <select id="greetingMode">
+                <option value="auto">有招呼框就填写，否则按平台默认沟通</option>
+                <option value="strict">只投点击前能填写专属话术的岗位</option>
+                <option value="preview">只推荐话术，正式投递沿用平台默认沟通</option>
+              </select>
+            </div>
+            <label class="check-row"><input id="includeClosing" type="checkbox"><span>字数允许时，附上实习经历和演示视频说明</span></label>
+            <p class="hint">按职位名、技能和描述匹配。试运行可在日志展开全文。若平台直接建立沟通，匹配的话术会列为待补发。不会上传视频。</p>
+          </div>
+          <input id="pageSeconds" type="hidden" value="3">
+          <input id="detailSeconds" type="hidden" value="6">
+          <div class="card">
+            <div class="card-head">
+              <h2>每日自动运行</h2>
+              <label class="switch">
+                <input id="enabled" type="checkbox">
+                <span class="switch-track" aria-hidden="true"></span>
+              </label>
+            </div>
+            <div class="field">
+              <label for="scheduleTime">每天开始时间</label>
+              <input id="scheduleTime" type="time" step="60">
+              <p class="hint">开启后，Edge 保持运行时会按点自动投递；若到点时浏览器没开，下次打开后会自动补跑当天一次。每日任务互不重复。</p>
+            </div>
+            <div class="notice">想连浏览器都没开也能准点启动？可在项目目录运行一次 <code>npm run task:install -- -Time "09:30"</code>，安装 Windows 计划任务作为后备启动器。</div>
+          </div>
+
+          <div class="card">
+            <div class="card-head">
+              <h2>数量与节奏</h2>
+              <span class="card-note">达到上限或平台限制即自动停止</span>
+            </div>
+            <div class="grid-2">
+              <div class="field">
+                <label for="dailyMax">每日投递上限</label>
+                <input id="dailyMax" type="number" min="0" max="500" step="1">
+                <p class="hint">0 = 不设本地次数上限，仅受 BOSS 官方上限限制。</p>
+              </div>
+              <div class="field">
+                <label for="dryRunMax">试运行最多扫描</label>
+                <input id="dryRunMax" type="number" min="1" max="200" step="1">
+                <p class="hint">个职位；不会点击“立即沟通”。</p>
+              </div>
+              <div class="field">
+                <label for="minSeconds">投递最短间隔（秒）</label>
+                <input id="minSeconds" type="number" min="1" max="120" step="1">
+              </div>
+              <div class="field">
+                <label for="maxSeconds">投递最长间隔（秒）</label>
+                <input id="maxSeconds" type="number" min="1" max="300" step="1">
+              </div>
+              <div class="field">
+                <label for="consecutiveFailures">连续失败几次后停止</label>
+                <input id="consecutiveFailures" type="number" min="1" max="10" step="1">
+              </div>
+              <div class="field">
+                <label for="maxScrollAttempts">列表无新增时重试次数</label>
+                <input id="maxScrollAttempts" type="number" min="1" max="10" step="1">
+              </div>
+            </div>
+          </div>
+
+          <div class="card">
+            <div class="card-head">
+              <h2>其他过滤</h2>
+            </div>
+            <label class="check-row">
+              <input id="skipHeadhunter" type="checkbox">
+              <span>跳过猎头发布的职位</span>
+            </label>
+            <div class="field inline-field">
+              <label for="activeWithinDays">BOSS 最近活跃天数</label>
+              <div class="suffix-input">
+                <input id="activeWithinDays" type="number" min="0" max="3650" step="1">
+                <span>天内</span>
+              </div>
+              <p class="hint">0 表示不按活跃时间过滤；页面没有活跃信息时不会误杀。</p>
+            </div>
+          </div>
+
+          <div class="card">
+            <div class="card-head">
+              <h2>数据与记录</h2>
+              <span class="card-note">数据只保存在本机浏览器</span>
+            </div>
+            <div class="data-actions">
+              <button id="exportHistory" type="button" class="btn btn-line">导出投递记录 CSV</button>
+              <button id="resetToday" type="button" class="btn btn-line">重置今日统计</button>
+              <button id="clearHistory" type="button" class="btn btn-line danger-line">清空历史与去重</button>
+            </div>
+            <p class="hint">“重置今日统计”只清零今天的数字，不会清除已投递去重名单；“清空历史与去重”会清除全部记录与已处理名单，之后可能再次向已沟通过的 BOSS 发起沟通。</p>
+          </div>
+        </section>
+
+        <section id="tab-logs" class="tab-panel" role="tabpanel">
+          <details class="card" id="singleBox">
+            <summary>单岗核对与投递</summary>
+            <p class="hint">沿用已保存的筛选条件。只在所选搜索的首批列表中找指定职位，找不到就停止。</p>
+            <div class="field"><label for="singleQuery">城市与搜索词</label><select id="singleQuery"></select></div>
+            <div class="field"><label for="singleUrl">职位链接</label><input id="singleUrl" type="text" placeholder="粘贴 BOSS 职位链接"></div>
+            <button id="previewOne" type="button" class="btn btn-line">仅核对指定职位</button>
+          </details>
+          <div id="singleResult" class="card" hidden></div>
+          <div class="log-summary" id="lastRunSummary">暂无运行记录</div>
+          <div class="card" id="receiptCard" hidden>
+            <div class="card-head"><h2>最近一次沟通</h2></div>
+            <div id="receiptJob"></div>
+            <p id="receiptStatus" class="hint"></p>
+            <button class="btn btn-line" id="checkReceipt" type="button">核验会话回执</button>
+            <p class="hint">请在同一窗口打开 BOSS 消息并选中对应会话。仅核对本人发出的文案、送达状态及发简历按钮，不会代发。</p>
+          </div>
+          <details id="pendingList" class="card" hidden>
+            <summary id="pendingTitle"></summary>
+            <p class="hint">请先核对 BOSS 聊天记录。复制只会写入剪贴板，发送后可手动标记完成。</p>
+            <div id="pendingItems"></div>
+          </details>
+          <div id="logList" class="log-list" aria-live="polite"></div>
+        </section>
+      </div>
+    </main>
+
+    <footer class="footer">
+      <span id="saveStatus" class="save-status">设置会自动保存</span>
+      <span class="footer-brand">本地匹配 · 不读取密码</span>
+    </footer>
+  </div>
+  <script src="../lib/shared.js"></script>
+  <script src="popup.js"></script>
+</body>
+</html>

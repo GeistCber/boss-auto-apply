@@ -1,0 +1,382 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>BOSS 直聘 · 自动化测试夹具</title>
+<style>
+  * { box-sizing: border-box; }
+  body { margin: 0; font-family: "Microsoft YaHei", "Segoe UI", sans-serif; background: #f4f7f6; color: #1b2d2a; }
+  .top { height: 52px; background: #fff; border-bottom: 1px solid #e2e9e7; display: flex; align-items: center; padding: 0 24px; gap: 14px; }
+  .logo { font-weight: 800; color: #00b3aa; font-size: 18px; }
+  .fixture-tag { background: #fff3dd; color: #a7650a; font-size: 12px; padding: 2px 8px; border-radius: 99px; }
+  .search-note { color: #7d8f8b; font-size: 12px; }
+  .layout { display: flex; gap: 16px; padding: 16px 24px; align-items: flex-start; }
+  .job-list-container { width: 430px; height: 300px; overflow-y: auto; background: #fff; border: 1px solid #e0e8e6; border-radius: 10px; flex: 0 0 auto; }
+  .job-list-box { list-style: none; margin: 0; padding: 8px; }
+  .job-card-wrapper { list-style: none; margin: 0 0 8px; padding: 11px 12px; border: 1px solid #e6eeec; border-radius: 9px; cursor: pointer; background: #fff; }
+  .job-card-wrapper:hover, .job-card-wrapper.active { border-color: #64cfc5; background: #f2fcfa; }
+  .job-card-left { color: inherit; text-decoration: none; display: block; }
+  .job-title { display: flex; justify-content: space-between; gap: 12px; align-items: baseline; }
+  .job-name { font-size: 15px; font-weight: 700; color: #152b27; text-decoration: none; }
+  .job-salary { font-size: 13px; color: #00a69d; font-weight: 700; white-space: nowrap; }
+  .tag-list { list-style: none; margin: 7px 0 0; padding: 0; display: flex; flex-wrap: wrap; gap: 5px; }
+  .tag-list li { background: #f0f5f4; color: #6a7e79; border-radius: 4px; padding: 2px 6px; font-size: 11px; }
+  .job-card-footer { display: flex; justify-content: space-between; gap: 10px; margin-top: 8px; color: #788b86; font-size: 12px; }
+  .company-name { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .job-area { flex: 0 0 auto; color: #607873; }
+  .job-detail-container { flex: 1; min-height: 520px; background: #fff; border: 1px solid #e0e8e6; border-radius: 10px; padding: 20px 22px; }
+  .job-detail-header { display: flex; justify-content: space-between; gap: 16px; align-items: baseline; }
+  .job-detail-header .job-name { font-size: 20px; }
+  .job-detail-header .job-salary { font-size: 16px; }
+  .job-keyword-list { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 12px; }
+  .job-keyword-list span { background: #f4f8f7; color: #58726c; border: 1px solid #e7efed; border-radius: 5px; padding: 3px 8px; font-size: 12px; }
+  .job-detail-section { margin-top: 18px; }
+  .job-detail-section h3 { margin: 0 0 7px; font-size: 14px; color: #203c36; }
+  .job-sec-text { font-size: 13px; line-height: 1.75; color: #4d635e; white-space: pre-line; }
+  .location-address { font-size: 13px; color: #4d635e; line-height: 1.7; }
+  .job-detail-op { display: flex; align-items: center; justify-content: space-between; margin-top: 22px; padding-top: 14px; border-top: 1px dashed #e4ecea; }
+  .info-public { font-size: 12px; color: #1b8c67; }
+  .btn { border: 1px solid #d7e4e1; background: #fff; color: #34534c; border-radius: 7px; padding: 7px 14px; font: inherit; font-size: 13px; cursor: pointer; text-decoration: none; display: inline-block; }
+  .btn-primary { background: #00b3aa; border-color: #00b3aa; color: #fff; font-weight: 600; }
+  .btn-startchat { background: #00b3aa; border-color: #00b3aa; color: #fff; font-weight: 700; padding: 9px 22px; }
+  .empty { padding: 34px 20px; color: #8ca09b; text-align: center; font-size: 13px; }
+  .dialog-wrap { position: fixed; inset: 0; background: rgba(8, 28, 25, 0.45); display: flex; align-items: center; justify-content: center; z-index: 999; }
+  .dialog-content { width: 400px; background: #fff; border-radius: 12px; padding: 20px; box-shadow: 0 16px 48px rgba(0, 0, 0, 0.2); }
+  .dialog-title { font-size: 16px; font-weight: 700; margin-bottom: 10px; }
+  .dialog-desc { font-size: 13px; color: #5d736d; line-height: 1.7; margin: 0 0 12px; }
+  .dialog-btns { display: flex; justify-content: flex-end; gap: 8px; margin-top: 16px; }
+  .resume-list { display: flex; flex-direction: column; gap: 7px; }
+  .resume-item { display: flex; align-items: center; gap: 8px; border: 1px solid #dfe9e7; border-radius: 8px; padding: 9px 10px; cursor: pointer; font-size: 13px; }
+  .resume-item:has(input:checked) { border-color: #4dc9bf; background: #f0fbf9; }
+  .resume-item input { accent-color: #00b3aa; }
+  .toast { position: fixed; left: 50%; top: 72px; transform: translateX(-50%); background: #132d29; color: #fff; border-radius: 8px; padding: 9px 16px; font-size: 13px; z-index: 1000; }
+  .nav-log { padding: 0 24px 20px; color: #8a9c98; font-size: 11px; }
+</style>
+</head>
+<body>
+<div class="top">
+  <span class="logo">BOSS直聘</span>
+  <span class="fixture-tag">本地模拟页面 · 不连接真实 BOSS</span>
+  <span class="search-note" id="searchNote"></span>
+</div>
+<div class="layout">
+  <div class="job-list-container" id="listContainer">
+    <ul class="job-list-box" id="jobList"></ul>
+  </div>
+  <div class="job-detail-container">
+    <div class="job-detail" id="detail">
+      <div class="job-detail-header"><h1 class="job-name" id="detailTitle"></h1><span class="job-salary" id="detailSalary"></span></div>
+      <div class="job-keyword-list" id="detailTags"></div>
+      <div class="job-detail-section"><h3>职位描述</h3><div class="job-sec-text" id="detailContent"></div></div>
+      <div class="job-detail-section"><h3>工作地址</h3><div class="location-address" id="detailAddress"></div></div>
+      <div class="job-detail-op">
+        <span class="info-public" id="detailActive"></span>
+        <a class="btn btn-startchat" id="applyBtn" href="javascript:void(0)">立即沟通</a>
+      </div>
+    </div>
+  </div>
+</div>
+<div class="nav-log" id="navLog"></div>
+<div id="modalRoot"></div>
+<div id="toast" class="toast" style="display:none"></div>
+
+<script>
+(function () {
+  'use strict';
+  const params = new URLSearchParams(location.search);
+  const query = params.get('query') || '';
+  const LOG_KEY = 'mockBossLog';
+
+  function readLog() {
+    try { return JSON.parse(localStorage.getItem(LOG_KEY) || '[]'); } catch (_e) { return []; }
+  }
+  function writeLog(entry) {
+    const log = readLog();
+    log.push({ ...entry, at: Date.now() });
+    localStorage.setItem(LOG_KEY, JSON.stringify(log));
+  }
+  if (query === '__reset__') {
+    localStorage.setItem(LOG_KEY, '[]');
+    localStorage.setItem('mockBossLastQuery', '');
+    return;
+  }
+  localStorage.setItem('mockBossLastQuery', query);
+
+  const JOBS = {
+    'CAD': [
+      { id: 'cad-001', title: 'CAD机械制图工程师', salary: '8-12K', area: '杭州·西湖区·三墩', company: '杭州精工机械有限公司', tags: ['CAD', 'SolidWorks', '五险一金'], content: '岗位职责：负责机械制图、三维建模，熟练使用 AutoCAD、SolidWorks；配合工程师完成图纸输出。', address: '杭州市西湖区文三路100号精工大厦', active: '今日活跃', mode: 'success' },
+      { id: 'cad-002', title: '机械制图工程师（CAD）', salary: '7-10K', area: '杭州·西湖区·文三路', company: '西湖智造科技有限公司', tags: ['CAD', '机械制图', '双休'], content: '负责二维制图、图纸审核与归档，熟练使用 AutoCAD。', address: '杭州市西湖区文三路200号智慧大厦', active: '刚刚活跃', mode: 'resume' },
+      { id: 'cad-003', title: 'CAD绘图员', salary: '6-8K', area: '杭州·萧山区·北干', company: '萧山机械制造厂', tags: ['CAD', 'AutoCAD'], content: '负责 CAD 绘图与机械制图，能看懂机械图纸。', address: '杭州市萧山区金城路88号', active: '今日活跃', mode: 'success' },
+      { id: 'cad-004', title: 'CAD机械工程师', salary: '9-15K', area: '杭州·西湖区·蒋村', company: '某机电设备公司', tags: ['CAD', '机械'], content: '岗位职责：负责电话销售、客户开发，完成销售指标；公司提供客户名单。', address: '杭州市西湖区蒋村街道', active: '今日活跃', mode: 'success' },
+      { id: 'cad-005', title: '机械结构工程师', salary: '10-14K', area: '杭州·西湖区·紫金港', company: '某某智能装备有限公司', tags: ['机械', 'SolidWorks'], content: '负责机械结构设计，熟练使用 SolidWorks 进行建模与出图。', address: '杭州市西湖区紫金港路', active: '今日活跃', mode: 'success' },
+    ],
+    '机械': [
+      { id: 'mech-001', title: '机械设计工程师', salary: '10-15K', area: '杭州·西湖区·三墩', company: '西溪自动化设备有限公司', tags: ['机械设计', 'SolidWorks', '双休'], content: '负责机械设计、机械制图与三维建模，熟练使用 SolidWorks。', address: '杭州市西湖区西园路66号', active: '今日活跃', mode: 'success' },
+      { id: 'mech-002', title: '机械设备销售', salary: '8-13K', area: '杭州·西湖区·古荡', company: '某机械销售公司', tags: ['机械', '销售'], content: '负责机械设备销售与客户拓展。', address: '杭州市西湖区古荡', active: '今日活跃', mode: 'success' },
+      { id: 'mech-003', title: '机械装配工', salary: '6-8K', area: '杭州·西湖区·转塘', company: '某装配厂', tags: ['机械', '装配'], content: '负责设备装配与调试，能看懂基本图纸。', address: '杭州市西湖区转塘', active: '今日活跃', mode: 'success' },
+      { id: 'mech-004', title: 'CAD开发工程师（Qt方向）', salary: '10-16K', area: '杭州·西湖区·三墩', company: '西溪工业软件有限公司', tags: ['CAD', 'Qt', '双休'], content: '负责 CAD 软件二次开发，使用 Qt/C++ 完成界面与功能模块。', address: '杭州市西湖区西园路88号', active: '今日活跃', mode: 'mismatch' },
+    ],
+    'LIMIT': [
+      { id: 'limit-001', title: 'CAD制图工程师', salary: '8-11K', area: '杭州·西湖区·三墩', company: '限额测试有限公司', tags: ['CAD', '制图'], content: '负责机械制图与图纸整理。', address: '杭州市西湖区三墩', active: '今日活跃', mode: 'limit' },
+    ],
+  };
+
+  const extraJob = { id: 'cad-006', title: 'CAD制图助理', salary: '6-8K', area: '杭州·西湖区·古荡', company: '古荡设计工作室', tags: ['CAD', '制图'], content: '协助完成机械制图、图纸整理，熟练使用 AutoCAD。', address: '杭州市西湖区古荡文三西路', active: '今日活跃', mode: 'success' };
+
+  for (const mode of ['strict', 'stale', 'timeout', 'draft', 'dialog', 'ambiguous']) {
+    JOBS[mode] = [{ ...JOBS.CAD[1], id: mode, mode, title: 'Qt / OCCT 开发', tags: ['CAD', 'C++'], content: '负责三维工业软件开发，使用 Qt 和 OCCT。' }];
+  }
+  JOBS.ai = [{ ...JOBS.strict[0], id: 'ai', title: 'AI 应用开发', content: '基于大模型和 MCP 搭建自动化工作流。', mode: 'ai' }];
+  JOBS.batch = Array.from({ length: 50 }, (_, i) => ({ ...JOBS.CAD[2], id: 'excluded-' + i }));
+  let jobs = (JOBS[query] || []).slice();
+  let extraLoaded = false;
+  let currentJob = null;
+  let modalKind = '';
+  const listEl = document.getElementById('jobList');
+  const listContainer = document.getElementById('listContainer');
+  const searchNote = document.getElementById('searchNote');
+
+  searchNote.textContent = query ? `当前搜索关键词：${query}｜城市：${params.get('city') || ''}` : '';
+  document.getElementById('navLog').textContent = `夹具日志：${readLog().length} 条`;
+
+  function el(tag, className, text) {
+    const node = document.createElement(tag);
+    if (className) node.className = className;
+    if (text != null) node.textContent = text;
+    return node;
+  }
+
+  function renderCards() {
+    listEl.textContent = '';
+    if (!jobs.length) {
+      listEl.appendChild(el('li', 'empty', '暂时没有更多职位'));
+      return;
+    }
+    for (const job of jobs) {
+      const li = el('li', 'job-card-wrapper');
+      li.dataset.jobId = job.id;
+      if (currentJob && currentJob.id === job.id) li.classList.add('active');
+      const a = el('a', 'job-card-left');
+      a.href = `/job_detail/${job.id}.html?ka=search_list`;
+      const info = el('div', 'job-info');
+      const titleRow = el('div', 'job-title');
+      titleRow.append(el('a', 'job-name', job.title), el('span', 'job-salary', job.salary));
+      titleRow.querySelector('a').href = `/job_detail/${job.id}.html`;
+      const tags = el('ul', 'tag-list');
+      for (const tag of job.tags) tags.appendChild(el('li', '', tag));
+      info.append(titleRow, tags);
+      const footer = el('div', 'job-card-footer');
+      footer.append(el('span', 'company-name', job.company), el('span', 'job-area', job.area));
+      a.append(info, footer);
+      a.addEventListener('click', (event) => event.preventDefault());
+      li.appendChild(a);
+      li.addEventListener('click', () => selectJob(job.id));
+      listEl.appendChild(li);
+    }
+    document.getElementById('navLog').textContent = `夹具日志：${readLog().length} 条｜当前页 ${jobs.length} 个职位`;
+  }
+
+  function selectJob(jobId) {
+    const job = jobs.find((item) => item.id === jobId);
+    if (!job) return;
+    currentJob = job;
+    writeLog({ type: 'open', jobId: job.id });
+    renderCards();
+    document.getElementById('detailTitle').textContent = job.title;
+    document.getElementById('detailSalary').textContent = job.salary;
+    const tags = document.getElementById('detailTags');
+    tags.textContent = '';
+    for (const tag of job.tags) tags.appendChild(el('span', '', tag));
+    document.getElementById('detailContent').textContent = job.content;
+    document.getElementById('detailAddress').textContent = job.address;
+    document.getElementById('detailActive').textContent = job.active || '今日活跃';
+    const applyBtn = document.getElementById('applyBtn');
+    applyBtn.textContent = '立即沟通';
+    applyBtn.dataset.jobId = job.mode === 'stale' ? 'old-job' : job.id;
+    document.getElementById('greeting')?.remove();
+    if (job.mode === 'ai') {
+      const field = el('div');
+      field.id = 'greeting';
+      field.contentEditable = 'true';
+      field.setAttribute('aria-label', '招呼语');
+      field.style.cssText = 'min-width:120px;min-height:30px;white-space:pre-wrap';
+      applyBtn.before(field);
+    }
+    if (job.mode === 'strict' || job.mode === 'draft') {
+      const field = el('textarea');
+      field.id = 'greeting';
+      field.maxLength = 85;
+      field.placeholder = '输入招呼语';
+      if (job.mode === 'draft') field.value = '用户草稿';
+      applyBtn.before(field);
+    }
+  }
+
+  function closeModal() {
+    document.getElementById('modalRoot').textContent = '';
+    modalKind = '';
+  }
+
+  function showSuccessModal(job) {
+    modalKind = 'success';
+    const root = document.getElementById('modalRoot');
+    root.textContent = '';
+    const wrap = el('div', 'dialog-wrap');
+    wrap.setAttribute('role', 'dialog');
+    const content = el('div', 'dialog-content');
+    content.append(el('div', 'dialog-title', '已向BOSS发送消息'), el('p', 'dialog-desc', `已向「${job.company}」发送沟通消息，可继续浏览其他职位。`));
+    const btns = el('div', 'dialog-btns');
+    const go = el('button', 'btn', '去沟通');
+    go.type = 'button';
+    go.addEventListener('click', () => writeLog({ type: 'gochat', jobId: job.id }));
+    const stay = el('button', 'btn btn-primary', '留在此页');
+    stay.type = 'button';
+    stay.addEventListener('click', () => {
+      writeLog({ type: 'stay', jobId: job.id });
+      closeModal();
+      const applyBtn = document.getElementById('applyBtn');
+      if (applyBtn.dataset.jobId === job.id) applyBtn.textContent = '继续沟通';
+      document.getElementById('navLog').textContent = `夹具日志：${readLog().length} 条`;
+    });
+    btns.append(go, stay);
+    content.appendChild(btns);
+    wrap.appendChild(content);
+    root.appendChild(wrap);
+  }
+
+  function showResumeModal(job) {
+    modalKind = 'resume';
+    const root = document.getElementById('modalRoot');
+    root.textContent = '';
+    const wrap = el('div', 'dialog-wrap');
+    wrap.setAttribute('role', 'dialog');
+    const content = el('div', 'dialog-content');
+    content.append(el('div', 'dialog-title', '选择简历'), el('p', 'dialog-desc', '请选择要发送给招聘者的简历：'));
+    const list = el('div', 'resume-list');
+    for (const [index, name] of ['默认简历', 'CAD方向简历', '运营简历'].entries()) {
+      const label = el('label', 'resume-item');
+      const input = document.createElement('input');
+      input.type = 'radio';
+      input.name = 'resume';
+      input.value = name;
+      if (index === 0) input.checked = true;
+      label.append(input, document.createTextNode(name));
+      list.appendChild(label);
+    }
+    const btns = el('div', 'dialog-btns');
+    const cancel = el('button', 'btn', '取消');
+    cancel.type = 'button';
+    cancel.addEventListener('click', () => { writeLog({ type: 'resume-cancel', jobId: job.id }); closeModal(); });
+    const confirm = el('button', 'btn btn-primary', '确定');
+    confirm.type = 'button';
+    confirm.addEventListener('click', () => {
+      const chosen = content.querySelector('input[name="resume"]:checked');
+      const value = chosen ? chosen.value : '';
+      writeLog({ type: 'resume-selected', jobId: job.id, resume: value });
+      closeModal();
+      showSuccessModal(job);
+    });
+    btns.append(cancel, confirm);
+    const greeting = el('textarea');
+    greeting.placeholder = '打招呼';
+    confirm.addEventListener('click', () => writeLog({ type: 'greeting', jobId: job.id, text: greeting.value }));
+    content.append(list, greeting, btns);
+    wrap.appendChild(content);
+    root.appendChild(wrap);
+  }
+
+  function showMismatchModal(job) {
+    modalKind = 'mismatch';
+    const root = document.getElementById('modalRoot');
+    root.textContent = '';
+    const wrap = el('div', 'dialog-wrap');
+    wrap.setAttribute('role', 'dialog');
+    const content = el('div', 'dialog-content');
+    content.append(el('div', 'dialog-title', '工作经历不匹配'), el('p', 'dialog-desc', '您的工作经历与该岗位要求不匹配，得到回复的概率较低，建议您选择其他职位沟通。'));
+    const btns = el('div', 'dialog-btns');
+    const skip = el('button', 'btn', '选择其他职位');
+    skip.type = 'button';
+    skip.addEventListener('click', () => { writeLog({ type: 'mismatch-skip', jobId: job.id }); closeModal(); });
+    const proceed = el('button', 'btn btn-primary', '继续沟通');
+    proceed.type = 'button';
+    proceed.addEventListener('click', () => {
+      writeLog({ type: 'mismatch-continue', jobId: job.id });
+      closeModal();
+      showSuccessModal(job);
+    });
+    btns.append(skip, proceed);
+    content.appendChild(btns);
+    wrap.appendChild(content);
+    root.appendChild(wrap);
+  }
+
+  function showLimitModal(job) {
+    modalKind = 'limit';
+    const root = document.getElementById('modalRoot');
+    root.textContent = '';
+    const wrap = el('div', 'dialog-wrap');
+    wrap.setAttribute('role', 'dialog');
+    const content = el('div', 'dialog-content');
+    content.append(el('div', 'dialog-title', '今日沟通人数已达上限'), el('p', 'dialog-desc', '今日沟通人数已达上限，请明天再来。'));
+    const btns = el('div', 'dialog-btns');
+    const ok = el('button', 'btn btn-primary', '知道了');
+    ok.type = 'button';
+    ok.addEventListener('click', () => { writeLog({ type: 'limit-ack', jobId: job.id }); closeModal(); });
+    btns.appendChild(ok);
+    content.appendChild(btns);
+    wrap.appendChild(content);
+    root.appendChild(wrap);
+  }
+
+  document.getElementById('applyBtn').addEventListener('click', (event) => {
+    event.preventDefault();
+    const job = currentJob;
+    if (!job) return;
+    writeLog({ type: 'apply-click', jobId: job.id });
+    if (job.mode === 'timeout') return;
+    if (job.mode === 'ai') writeLog({ type: 'greeting', jobId: job.id, text: document.getElementById('greeting').innerText });
+    if (job.mode === 'strict') writeLog({ type: 'greeting', jobId: job.id, text: document.getElementById('greeting').value });
+    if (job.mode === 'dialog') {
+      const root = el('div', 'dialog-content');
+      const input = el('textarea');
+      input.placeholder = '自我介绍';
+      const send = el('button', 'btn', '发送');
+      send.addEventListener('click', () => {
+        writeLog({ type: 'greeting', jobId: job.id, text: input.value });
+        showSuccessModal(job);
+      });
+      root.append(el('h3', '', '打招呼'), input, send);
+      document.getElementById('modalRoot').append(root);
+      return;
+    }
+    if (job.mode === 'ambiguous') {
+      showResumeModal(job);
+      document.querySelectorAll('.resume-item')[1].lastChild.textContent = 'CAD方向简历旧版';
+      return;
+    }
+    if (job.mode === 'limit') showLimitModal(job);
+    else if (job.mode === 'mismatch') showMismatchModal(job);
+    else if (job.mode === 'resume') showResumeModal(job);
+    else showSuccessModal(job);
+  });
+
+  listContainer.addEventListener('scroll', () => {
+    if (query === 'CAD' && !extraLoaded && listContainer.scrollTop + listContainer.clientHeight >= listContainer.scrollHeight - 30) {
+      extraLoaded = true;
+      writeLog({ type: 'load-more', query });
+      setTimeout(() => {
+        jobs.push(extraJob);
+        renderCards();
+      }, 280);
+    }
+  });
+
+  if (!jobs.length) {
+    listEl.appendChild(el('li', 'empty', '暂时没有更多职位'));
+  } else {
+    renderCards();
+  }
+})();
+</script>
+</body>
+</html>

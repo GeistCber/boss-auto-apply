@@ -1,0 +1,535 @@
+/* BOSS 自动投递助手 — MV3 Service Worker */
+importScripts('lib/shared.js');
+
+const S = self.BossShared;
+const K = S.STORAGE_KEYS;
+const ALARM_TICK = 'boss-auto-apply-tick';
+const STALE_MS = 120000;
+
+let opChain = Promise.resolve();
+function enqueue(fn) {
+  const next = opChain.then(fn, fn);
+  opChain = next.then(() => undefined, () => undefined);
+  return next;
+}
+
+async function storageGet(keys) {
+  return (await chrome.storage.local.get(keys)) || {};
+}
+
+async function storageSet(values) {
+  await chrome.storage.local.set(values);
+}
+
+async function ensureTickAlarm() {
+  try {
+    const existing = await chrome.alarms.get(ALARM_TICK);
+    if (!existing) {
+      await chrome.alarms.create(ALARM_TICK, { delayInMinutes: 1, periodInMinutes: 1 });
+    }
+  } catch (_error) {
+    // 测试环境或扩展刚重载时偶尔还不可用，下一次初始化会补建。
+  }
+}
+
+async function initialize() {
+  const stored = await storageGet([K.config, K.runState, K.history, K.scheduleState, K.meta]);
+  const writes = {};
+  const cfg = S.normalizeConfig(stored[K.config]);
+  if (!stored[K.config]) writes[K.config] = cfg;
+  if (!stored[K.runState] || typeof stored[K.runState] !== 'object') writes[K.runState] = S.emptyRunState();
+  if (!stored[K.history] || typeof stored[K.history] !== 'object') writes[K.history] = S.normalizeHistory(null);
+  if (!stored[K.meta] || typeof stored[K.meta] !== 'object') writes[K.meta] = {};
+  if (
+    !stored[K.scheduleState] ||
+    typeof stored[K.scheduleState] !== 'object' ||
+    !Number.isFinite(stored[K.scheduleState].dueAt)
+  ) {
+    writes[K.scheduleState] = {
+      dueAt: S.nextOccurrence(cfg.schedule.time, new Date()).getTime(),
+      lastAttemptAt: 0,
+      lastAttemptDate: '',
+      lastResult: '',
+      lastError: '',
+    };
+  }
+  if (Object.keys(writes).length) await storageSet(writes);
+  await ensureTickAlarm();
+}
+
+async function finalizeRunFromBackground(reason, message, finishedAt) {
+  const now = finishedAt || Date.now();
+  const stored = await storageGet([K.runState]);
+  const run = S.normalizeRunState(stored[K.runState]);
+  if (!run.active) return run;
+  run.active = false;
+  run.stopRequested = false;
+  run.navigating = false;
+  run.finishedAt = now;
+  run.reason = reason;
+  run.message = message;
+  run.current = message;
+  run.logs.push(S.makeLog('warn', `后台停止：${message}`));
+  if (run.logs.length > S.MAX_LOGS) run.logs.splice(0, run.logs.length - S.MAX_LOGS);
+  await storageSet({ [K.runState]: run });
+  return run;
+}
+
+async function recoverStaleRun(now) {
+  const stored = await storageGet([K.runState]);
+  const run = S.normalizeRunState(stored[K.runState]);
+  if (!run.active) return run;
+  const lastBeat = Number(run.heartbeatAt) || Number(run.startedAt) || 0;
+  if (now - lastBeat > STALE_MS) {
+    return finalizeRunFromBackground('heartbeat_timeout', '任务心跳超时，已自动安全停止。', now);
+  }
+  return run;
+}
+
+async function setScheduleNext(cfg, now, extra) {
+  const next = {
+    dueAt: S.nextOccurrence(cfg.schedule.time, new Date(now)).getTime(),
+    lastAttemptAt: now,
+    lastAttemptDate: S.todayKey(new Date(now)),
+    lastResult: 'started',
+    lastError: '',
+    ...(extra || {}),
+  };
+  await storageSet({ [K.scheduleState]: next });
+  return next;
+}
+
+async function startRunInternal(options) {
+  const source = options.source || 'manual';
+  const dryRun = Boolean(options.dryRun);
+  const preferredTabId = Number.isInteger(options.preferredTabId) ? options.preferredTabId : null;
+  const isAuto = source === 'schedule' || source === 'os-task';
+  const stored = await storageGet([K.config, K.runState, K.history, K.scheduleState, K.meta]);
+  const cfg = S.normalizeConfig(stored[K.config]);
+  const now = Date.now();
+  const today = S.todayKey(new Date(now));
+
+  const oldRun = S.normalizeRunState(stored[K.runState]);
+  if (oldRun.active && now - (Number(oldRun.heartbeatAt) || Number(oldRun.startedAt) || 0) <= STALE_MS) {
+    if (isAuto) await setScheduleNext(cfg, now, { lastResult: 'skipped_active' });
+    return { ok: false, code: 'ALREADY_RUNNING', message: '已有投递任务正在运行。' };
+  }
+  if (oldRun.active) {
+    await finalizeRunFromBackground('heartbeat_timeout', '上一次任务心跳超时，已自动安全停止。', now);
+  }
+
+  const validation = S.validateConfigForRun(cfg);
+  if (!validation.ok) {
+    if (isAuto) await setScheduleNext(cfg, now, { lastResult: 'config_invalid', lastError: validation.message });
+    return { ok: false, code: 'CONFIG_INVALID', message: validation.message };
+  }
+
+  const history = S.normalizeHistory(stored[K.history]);
+  const daily = history.daily[today] || S.freshDaily();
+  if (!dryRun && cfg.limits.dailyMax > 0 && daily.applied >= cfg.limits.dailyMax) {
+    const message = `今日已达到设定上限 ${cfg.limits.dailyMax} 次。`;
+    if (isAuto) await setScheduleNext(cfg, now, { lastResult: 'daily_limit_local', lastError: message });
+    return { ok: false, code: 'DAILY_LIMIT', message };
+  }
+
+  let queue = S.buildQueue(cfg).queries;
+  let single = null;
+  if (source === 'single') {
+    if (dryRun) {
+      const selected = queue.find(q => q.url === options.url);
+      if (!selected || !/^[a-zA-Z0-9_~-]{4,100}$/.test(options.jobId || '')) {
+        return { ok: false, message: '请选择已保存的搜索条件并填写有效职位链接。' };
+      }
+      single = { jobId: options.jobId, url: selected.url };
+    } else {
+      if (!oldRun.dryRun || oldRun.runId !== options.previewId || oldRun.reason !== 'single_ready' ||
+          !oldRun.single?.title || !oldRun.single.company || !oldRun.single.greeting ||
+          JSON.stringify(S.normalizeConfig(oldRun.configSnapshot)) !== JSON.stringify(cfg)) {
+        return { ok: false, message: '单岗预览已失效，请重新核对。' };
+      }
+      single = oldRun.single;
+    }
+    queue = queue.filter(q => q.url === single.url).slice(0, 1);
+  }
+  if (!queue.length) {
+    return { ok: false, code: 'CONFIG_INVALID', message: '没有可用的搜索关键词。' };
+  }
+
+  const meta = stored[K.meta] && typeof stored[K.meta] === 'object' ? { ...stored[K.meta] } : {};
+  const queueKey = queue.map((item) => item.url).join('|');
+  let startIndex = 0;
+  if (meta.resumeKey === queueKey && Number.isInteger(meta.resumeIndex) && meta.resumeIndex >= 0 && meta.resumeIndex < queue.length) {
+    startIndex = meta.resumeIndex;
+  } else if (Array.isArray(oldRun.queue) && oldRun.queue.map((item) => item.url).join('|') === queueKey &&
+    Number.isInteger(oldRun.queueIndex) && oldRun.queueIndex >= 0 && oldRun.queueIndex < queue.length &&
+    oldRun.reason !== 'search_exhausted') {
+    startIndex = oldRun.queueIndex;
+  }
+  if (!single) {
+    meta.resumeKey = queueKey;
+    meta.resumeIndex = startIndex;
+  }
+  let tab = null;
+  if (preferredTabId != null) {
+    try {
+      tab = await chrome.tabs.get(preferredTabId);
+    } catch (_error) {
+      tab = null;
+    }
+  }
+  if (!tab && Number.isInteger(meta.workerTabId)) {
+    try {
+      tab = await chrome.tabs.get(meta.workerTabId);
+      // 复核时用户可能已把工作页切到聊天，不能覆盖正在沟通的页面。
+      if (!S.isBossJobUrl(tab.url)) tab = null;
+    } catch (_error) {
+      tab = null;
+    }
+  }
+  if (!tab) {
+    tab = await chrome.tabs.create({ url: 'about:blank', active: source === 'manual' || !!single });
+  }
+  meta.workerTabId = tab.id;
+  const runId = `r${now.toString(36)}${Math.random().toString(36).slice(2, 6)}`;
+  const firstTarget = queue[startIndex] || queue[0];
+  const firstUrl = S.appendRunToken(firstTarget.url, runId);
+  const runState = {
+    ...S.emptyRunState(),
+    active: true,
+    single,
+    runId,
+    source,
+    dryRun,
+    startedAt: now,
+    heartbeatAt: now,
+    tabId: tab.id,
+    queue,
+    queueIndex: startIndex,
+    counts: { scanned: 0, matched: 0, applied: 0, skipped: 0, failed: 0 },
+    configSnapshot: cfg,
+    current: `准备打开搜索：${firstTarget.label || firstTarget.keyword}`,
+    message: '',
+    reason: '',
+    logs: [
+      S.makeLog('info', `${dryRun ? '开始试运行' : '开始投递'}（${single ? '仅指定职位' : source === 'manual' ? '手动' : source === 'schedule' ? '每日定时' : '系统任务'}）`),
+    ],
+  };
+  const writes = { [K.runState]: runState, [K.meta]: meta };
+  if (isAuto) {
+    writes[K.scheduleState] = {
+      dueAt: S.nextOccurrence(cfg.schedule.time, new Date(now)).getTime(),
+      lastAttemptAt: now,
+      lastAttemptDate: today,
+      lastResult: 'started',
+      lastError: '',
+    };
+  }
+  await storageSet(writes);
+
+  try {
+    await chrome.tabs.update(tab.id, {
+      url: firstUrl,
+      active: source === 'manual' || !!single,
+      autoDiscardable: false,
+    });
+  } catch (error) {
+    await finalizeRunFromBackground('tab_error', `无法打开投递页面：${error.message || error}`);
+    return { ok: false, code: 'TAB_ERROR', message: `无法打开投递页面：${error.message || error}` };
+  }
+  return { ok: true, runId, tabId: tab.id, keyword: firstTarget.keyword };
+}
+
+async function runTickInternal() {
+  const stored = await storageGet([K.config, K.runState, K.scheduleState, K.history]);
+  const cfg = S.normalizeConfig(stored[K.config]);
+  const now = Date.now();
+  const today = S.todayKey(new Date(now));
+  await recoverStaleRun(now);
+  if (!cfg.enabled) return { ok: true, skipped: 'disabled' };
+
+  let schedule = stored[K.scheduleState] && typeof stored[K.scheduleState] === 'object'
+    ? { ...stored[K.scheduleState] }
+    : {};
+  if (!Number.isFinite(schedule.dueAt)) {
+    schedule.dueAt = S.nextOccurrence(cfg.schedule.time, new Date(now)).getTime();
+    await storageSet({ [K.scheduleState]: schedule });
+    return { ok: true, skipped: 'initialized' };
+  }
+  if (now < schedule.dueAt) return { ok: true, skipped: 'not_due' };
+
+  const latestRun = S.normalizeRunState((await storageGet([K.runState]))[K.runState]);
+  if (latestRun.active) {
+    await setScheduleNext(cfg, now, { lastResult: 'skipped_active' });
+    return { ok: true, skipped: 'already_running' };
+  }
+
+  const result = await startRunInternal({ source: 'schedule', dryRun: false });
+  if (!result.ok && result.code === 'CONFIG_INVALID') {
+    await notify(
+      '自动投递未启动',
+      `筛选条件还不完整：${result.message}`,
+      'boss-schedule-config',
+    );
+  } else if (!result.ok && result.code === 'DAILY_LIMIT') {
+    await setScheduleNext(cfg, now, { lastResult: 'daily_limit_local', lastError: result.message });
+  }
+  return result;
+}
+
+function tick() {
+  return enqueue(() => runTickInternal());
+}
+
+async function notify(title, message, id) {
+  try {
+    await chrome.notifications.create(id || `boss-${Date.now()}`, {
+      type: 'basic',
+      iconUrl: chrome.runtime.getURL('icons/icon128.png'),
+      title: String(title).slice(0, 60),
+      message: String(message).slice(0, 220),
+      priority: 2,
+    });
+  } catch (_error) {
+    // 某些环境禁用通知时不影响投递。
+  }
+}
+
+async function handleMessage(message, sender) {
+  await ready;
+  const type = message && message.type;
+  if (type === 'CLAIM_QUERY') {
+    return enqueue(async () => {
+      const run = S.normalizeRunState((await storageGet(K.runState))[K.runState]);
+      if (!run.active || run.runId !== message.runId || run.queueIndex !== message.index ||
+          run.tabId !== sender.tab?.id || !sender.documentId) return { ok: false };
+      const owner = run.queryOwner;
+      if (owner?.index === run.queueIndex && owner.documentId !== sender.documentId) {
+        return { ok: false };
+      }
+      run.queryOwner = { index: run.queueIndex, documentId: sender.documentId };
+      await storageSet({ [K.runState]: run });
+      return { ok: true, run };
+    });
+  }
+  if (type === 'PREVIEW_ONE' || type === 'APPLY_ONE') {
+    if (!sender.url?.startsWith(chrome.runtime.getURL('popup/popup.html'))) return { ok: false };
+    return enqueue(() => startRunInternal({ source: 'single', dryRun: type === 'PREVIEW_ONE',
+      jobId: message.jobId, url: message.url, previewId: message.previewId }));
+  }
+  if (type === 'START_RUN') {
+    return enqueue(() => startRunInternal({ source: 'manual', dryRun: Boolean(message.dryRun) }));
+  }
+  if (type === 'STOP_RUN') {
+    const stored = await storageGet([K.runState]);
+    const run = S.normalizeRunState(stored[K.runState]);
+    if (!run.active) return { ok: false, code: 'NOT_RUNNING', message: '当前没有运行中的任务。' };
+    run.stopRequested = true;
+    run.current = '正在停止…';
+    run.logs.push(S.makeLog('warn', '收到停止请求，将在当前步骤结束后停止。'));
+    if (run.logs.length > S.MAX_LOGS) run.logs.splice(0, run.logs.length - S.MAX_LOGS);
+    await storageSet({ [K.runState]: run });
+    if (Number.isInteger(run.tabId)) {
+      chrome.tabs.sendMessage(run.tabId, { type: 'STOP_REQUESTED' }).catch(() => {});
+    }
+    return { ok: true };
+  }
+  if (type === 'CONFIG_UPDATED') {
+    return enqueue(async () => {
+      const stored = await storageGet([K.config, K.scheduleState]);
+      const cfg = S.normalizeConfig(stored[K.config]);
+      const now = Date.now();
+      const prev = stored[K.scheduleState] && typeof stored[K.scheduleState] === 'object' ? stored[K.scheduleState] : {};
+      const next = {
+        ...prev,
+        dueAt: S.nextOccurrence(cfg.schedule.time, new Date(now)).getTime(),
+        lastError: '',
+      };
+      await storageSet({ [K.scheduleState]: next });
+      await ensureTickAlarm();
+      return { ok: true, dueAt: next.dueAt };
+    });
+  }
+  if (type === 'AUTO_RUN_REQUEST') {
+    const tabId = sender && sender.tab && Number.isInteger(sender.tab.id) ? sender.tab.id : null;
+    return enqueue(async () => {
+      const stored = await storageGet([K.config, K.scheduleState, K.runState, K.history]);
+      const cfg = S.normalizeConfig(stored[K.config]);
+      if (!cfg.enabled) return { ok: false, code: 'DISABLED', message: '每日自动投递未开启。' };
+      const now = Date.now();
+      const today = S.todayKey(new Date(now));
+      const schedule = stored[K.scheduleState] || {};
+      if (schedule.lastAttemptDate === today) {
+        return { ok: false, code: 'TODAY_DONE', message: '今天已经执行过自动任务。' };
+      }
+      if (!Number.isFinite(schedule.dueAt) || now < schedule.dueAt) {
+        return { ok: false, code: 'NOT_DUE', message: '还没有到设定的自动运行时间。' };
+      }
+      const history = S.normalizeHistory(stored[K.history]);
+      const daily = history.daily[today] || S.freshDaily();
+      if (cfg.limits.dailyMax > 0 && daily.applied >= cfg.limits.dailyMax) {
+        return { ok: false, code: 'DAILY_LIMIT', message: '今日已达到设定上限。' };
+      }
+      return startRunInternal({ source: 'os-task', dryRun: false, preferredTabId: tabId });
+    });
+  }
+  if (type === 'RESET_TODAY') {
+    const run = S.normalizeRunState((await storageGet([K.runState]))[K.runState]);
+    if (run.active) return { ok: false, code: 'RUNNING', message: '运行中不能重置今日统计，请先停止任务。' };
+    const stored = await storageGet([K.history]);
+    const history = S.normalizeHistory(stored[K.history]);
+    S.resetToday(history, S.todayKey(new Date()));
+    await storageSet({ [K.history]: history });
+    return { ok: true };
+  }
+  if (type === 'CHECK_RECEIPT') {
+    if (!sender.url?.startsWith(chrome.runtime.getURL('popup/popup.html'))) return { ok: false };
+    return enqueue(async () => {
+      const data = await storageGet([K.runState, K.history]);
+      if (data[K.runState]?.active) return { ok: false, message: '请在任务结束后核验。' };
+      const history = S.normalizeHistory(data[K.history]);
+      const record = history.records.find(item => item.at === message.at && item.key === message.key);
+      if (!record?.greetingText) return { ok: false, message: '未找到交流词记录。' };
+      const tabs = await chrome.tabs.query({ url: 'https://www.zhipin.com/web/geek/chat*', currentWindow: true });
+      if (tabs.length !== 1) return { ok: false, message: '请在本窗口仅打开一个 BOSS 消息页，选中对应会话。' };
+      const { company, title, greetingText } = record;
+      const result = await chrome.tabs.sendMessage(tabs[0].id, { type: 'CHECK_CHAT', company, title, greetingText })
+        .catch(() => null);
+      if (!result) return { ok: false, message: '未核对到对应公司和职位。请刷新消息页并选中目标会话。' };
+      if (result.blocked && !record.resumeName) record.resumeStatus = '发简历按钮不可用，请在双方回复后核对';
+      if (result.available && record.resumeStatus?.startsWith('发简历按钮不可用')) {
+        record.resumeStatus = '发简历按钮已开放，附件发送情况待核对';
+      }
+      if (result.receipt) {
+        record.greetingStatus = '会话核验：' + result.receipt;
+        record.verifiedAt = Date.now();
+      } else if (result.match) {
+        record.greetingStatus = '会话已有相同文字，送达未核实';
+      }
+      await storageSet({ [K.history]: history });
+      const status = result.match ? record.greetingStatus : '未发现相同文字，请手动核对，未发送消息';
+      return { ok: true, message: status + '｜' + record.resumeStatus };
+    });
+  }
+  if (type === 'GREETING_DONE') {
+    return enqueue(async () => {
+      const data = await storageGet([K.runState, K.history]);
+      if (data[K.runState]?.active) return { ok: false };
+      const history = S.normalizeHistory(data[K.history]);
+      const record = history.records.find(item => item.at === message.at && item.key === message.key);
+      if (record?.greetingStatus !== '待补发') return { ok: false };
+      record.greetingStatus = '手动标记已处理';
+      await storageSet({ [K.history]: history });
+      return { ok: true };
+    });
+  }
+  if (type === 'CLEAR_HISTORY') {
+    const run = S.normalizeRunState((await storageGet([K.runState]))[K.runState]);
+    if (run.active) return { ok: false, code: 'RUNNING', message: '运行中不能清空历史，请先停止任务。' };
+    await storageSet({ [K.history]: S.clearHistory() });
+    return { ok: true };
+  }
+  if (type === 'RUN_TICK') {
+    return tick();
+  }
+  if (type === 'PING') {
+    return { ok: true };
+  }
+  return { ok: false, code: 'UNKNOWN_MESSAGE' };
+}
+
+chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
+  handleMessage(message, sender)
+    .then((result) => sendResponse(result))
+    .catch((error) => sendResponse({ ok: false, code: 'BACKGROUND_ERROR', message: error && error.message ? error.message : String(error) }));
+  return true;
+});
+
+chrome.alarms.onAlarm.addListener((alarm) => {
+  if (alarm && (alarm.name === ALARM_TICK || String(alarm.name).startsWith('boss-test-tick'))) {
+    ready.then(() => tick()).catch(() => {});
+  }
+});
+
+chrome.tabs.onRemoved.addListener((tabId) => {
+  ready.then(async () => {
+    const stored = await storageGet([K.runState, K.meta]);
+    const run = S.normalizeRunState(stored[K.runState]);
+    if (run.active && run.tabId === tabId) {
+      await finalizeRunFromBackground('tab_closed', '投递标签页已关闭，任务停止。');
+    }
+    const meta = stored[K.meta] && typeof stored[K.meta] === 'object' ? { ...stored[K.meta] } : {};
+    if (meta.workerTabId === tabId) {
+      delete meta.workerTabId;
+      await storageSet({ [K.meta]: meta });
+    }
+  }).catch(() => {});
+});
+
+chrome.tabs.onUpdated.addListener((tabId, changeInfo, tab) => {
+  if (!changeInfo.url && changeInfo.status !== 'complete') return;
+  ready.then(async () => {
+    const stored = await storageGet([K.runState]);
+    const run = S.normalizeRunState(stored[K.runState]);
+    if (!run.active || run.tabId !== tabId) return;
+    const url = changeInfo.url || (tab && tab.url) || '';
+    if (!url || !/^https?:/i.test(url)) return;
+    if (/\/web\/passport\/|\/verify\.html|[?&]code=35\b|\/web\/user\/login/i.test(url)) {
+      await finalizeRunFromBackground('challenge', 'BOSS 要求登录或完成安全验证，请手动处理后重新运行。');
+      return;
+    }
+    const target = run.queue[run.queueIndex] || {};
+    if (changeInfo.status === 'complete' && !run.navigating && target.url && !S.urlMatchesJobQuery(url, target.url)) {
+      if (!S.isBossJobUrl(url)) {
+        await finalizeRunFromBackground('navigated_away', '投递页已离开职位列表，任务已停止。');
+      }
+    }
+  }).catch(() => {});
+});
+
+chrome.storage.onChanged.addListener((changes, areaName) => {
+  if (areaName !== 'local' || !changes[K.runState]) return;
+  const oldRun = changes[K.runState].oldValue;
+  const newRun = changes[K.runState].newValue;
+  if (newRun && !newRun.single && newRun.active && Array.isArray(newRun.queue) && newRun.queue.length) {
+    const nextIndex = Number.isInteger(newRun.queueIndex) ? newRun.queueIndex : 0;
+    const prevIndex = oldRun && Number.isInteger(oldRun.queueIndex) ? oldRun.queueIndex : -1;
+    if (!oldRun || oldRun.runId !== newRun.runId || prevIndex !== nextIndex) {
+      const queueKey = newRun.queue.map((item) => item.url).join('|');
+      storageGet([K.meta]).then(async (stored) => {
+        const meta = stored[K.meta] && typeof stored[K.meta] === 'object' ? { ...stored[K.meta] } : {};
+        if (meta.resumeKey !== queueKey || meta.resumeIndex !== nextIndex) {
+          meta.resumeKey = queueKey;
+          meta.resumeIndex = nextIndex;
+          await storageSet({ [K.meta]: meta });
+        }
+      }).catch(() => {});
+    }
+  }
+  if (oldRun && oldRun.active && newRun && !newRun.active && newRun.reason === 'search_exhausted') {
+    storageGet([K.meta]).then(async (stored) => {
+      const meta = stored[K.meta] && typeof stored[K.meta] === 'object' ? { ...stored[K.meta] } : {};
+      if (meta.resumeIndex !== 0) {
+        meta.resumeIndex = 0;
+        await storageSet({ [K.meta]: meta });
+      }
+    }).catch(() => {});
+  }
+  if (!oldRun || !oldRun.active || !newRun || newRun.active) return;
+  const run = S.normalizeRunState(newRun);
+  if (Number.isInteger(run.tabId)) {
+    chrome.tabs.update(run.tabId, { autoDiscardable: true }).catch(() => {});
+  }
+  const title = run.dryRun ? 'BOSS 试运行结束' : 'BOSS 自动投递结束';
+  const reason = run.message || run.reason || '任务已结束';
+  notify(title, `${reason}｜${S.summarizeRun(run)}`, `boss-finished-${run.runId || Date.now()}`);
+});
+
+const ready = initialize();
+
+chrome.runtime.onStartup.addListener(() => {
+  ready.then(() => tick()).catch(() => {});
+});
+
+chrome.runtime.onInstalled.addListener(() => {
+  ready.then(() => ensureTickAlarm()).catch(() => {});
+});
