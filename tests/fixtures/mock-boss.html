@@ -85,6 +85,10 @@
   'use strict';
   const params = new URLSearchParams(location.search);
   const query = params.get('query') || '';
+  if (query === 'VERIFY') {
+    location.replace('/web/geek/jobs?_security_check=1');
+    return;
+  }
   const LOG_KEY = 'mockBossLog';
 
   function readLog() {
@@ -128,6 +132,27 @@
   }
   JOBS.ai = [{ ...JOBS.strict[0], id: 'ai', title: 'AI 应用开发', content: '基于大模型和 MCP 搭建自动化工作流。', mode: 'ai' }];
   JOBS.batch = Array.from({ length: 50 }, (_, i) => ({ ...JOBS.CAD[2], id: 'excluded-' + i }));
+  const eligible = (id, mode = 'success') => ({
+    ...JOBS.CAD[0], id, title: 'Qt开发 ' + id, company: '模拟公司' + id,
+    tags: ['Qt', '经验不限', '本科'], mode,
+  });
+  JOBS.UNLIMITED = [eligible('first'), eligible('skip','mismatch'), eligible('second'), eligible('third')];
+  JOBS.MORE = [eligible('first'), eligible('fourth'), eligible('experience','experience'), eligible('fifth'), eligible('sixth'),
+    eligible('quota','limit'), eligible('after-quota')];
+  JOBS.LAST = [eligible('seventh'), eligible('extra')];
+  JOBS.QUOTA = [eligible('reminder','reminder'),eligible('last-place'),eligible('must-not-click')];
+  JOBS.ALLSEEN = [eligible('first'), eligible('second')];
+  JOBS.GOAL = Array.from({length: 10}, (_, i) => ({
+    ...JOBS.CAD[0], id: 'goal-' + i, title: 'CAD开发' + i,
+    tags: ['CAD', '经验不限', i === 0 ? '硕士' : (i % 2 ? '本科' : '大专')],
+    mode: i === 1 ? 'mismatch' : 'success'
+  }));
+  JOBS.FAST = [
+    ...Array.from({ length: 50 }, (_, i) => ({ ...JOBS.CAD[1], id: 'senior-' + i, tags: ['CAD', '3-5年', '本科'] })),
+    { ...JOBS.CAD[0], tags: ['CAD', '1~3年', '本科'], content: '不得读取该详情。电话销售岗位，明细应当被快速模式忽略。', active: '半年前活跃' },
+    { ...JOBS.CAD[2] },
+    { ...JOBS.CAD[3], title: 'CAD正式岗', tags: ['硕士', 'CAD'] },
+  ];
   let jobs = (JOBS[query] || []).slice();
   let extraLoaded = false;
   let currentJob = null;
@@ -174,6 +199,7 @@
       listEl.appendChild(li);
     }
     document.getElementById('navLog').textContent = `夹具日志：${readLog().length} 条｜当前页 ${jobs.length} 个职位`;
+    if (['UNLIMITED', 'MORE', 'LAST', 'ALLSEEN'].includes(query)) listEl.append(el('li', 'job-list-end', '没有更多职位了'));
   }
 
   function selectJob(jobId) {
@@ -189,7 +215,7 @@
     for (const tag of job.tags) tags.appendChild(el('span', '', tag));
     document.getElementById('detailContent').textContent = job.content;
     document.getElementById('detailAddress').textContent = job.address;
-    document.getElementById('detailActive').textContent = job.active || '今日活跃';
+    document.getElementById('detailActive').textContent = '陈女士 ' + (job.active || '今日活跃');
     const applyBtn = document.getElementById('applyBtn');
     applyBtn.textContent = '立即沟通';
     applyBtn.dataset.jobId = job.mode === 'stale' ? 'old-job' : job.id;
@@ -333,6 +359,24 @@
     const job = currentJob;
     if (!job) return;
     writeLog({ type: 'apply-click', jobId: job.id });
+    if (job.mode === 'experience') {
+      const box = el('div','dialog-wrap');
+      box.append(el('div','','工作经历不匹配 您的工作经历与该岗位要求不匹配，得到回复的概率较低，建议您选择其他职位沟通。 个人中心'));
+      document.getElementById('modalRoot').append(box);
+      return;
+    }
+    if (job.mode === 'reminder') {
+      const box = el('div','dialog-wrap');
+      const ok = el('button','btn','好');
+      ok.addEventListener('click', () => {
+        writeLog({type:'quota-notice', jobId:job.id});
+        box.remove();
+        showSuccessModal(job);
+      });
+      box.append(el('div','','温馨提示'),el('div','','您今天已与149位BOSS沟通，还剩1次沟通机会哦'),ok);
+      document.getElementById('modalRoot').append(box);
+      return;
+    }
     if (job.mode === 'timeout') return;
     if (job.mode === 'ai') writeLog({ type: 'greeting', jobId: job.id, text: document.getElementById('greeting').innerText });
     if (job.mode === 'strict') writeLog({ type: 'greeting', jobId: job.id, text: document.getElementById('greeting').value });

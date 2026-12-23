@@ -8,6 +8,8 @@ import { createRequire } from 'node:module';
 
 const require = createRequire(import.meta.url);
 const S = require('../extension/lib/shared.js');
+const quick = process.argv.includes('--quick');
+const goal = process.argv.includes('--goal');
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 const ROOT = path.resolve(__dirname, '..');
@@ -75,6 +77,8 @@ async function main() {
       `--disable-extensions-except=${EXTENSION_PATH}`,
       `--load-extension=${EXTENSION_PATH}`,
       '--no-first-run',
+      '--host-resolver-rules=MAP * ~NOTFOUND',
+      '--no-proxy-server',
       '--no-default-browser-check',
       '--disable-features=msEdgeFirstRunExperience,msEdgeSidebarV2',
       '--window-size=1280,900',
@@ -85,6 +89,7 @@ async function main() {
   });
 
   globalThis.__e2eContext = context;
+  await context.setOffline(true);
   const pageErrors = [];
   context.on('page', (page) => {
     page.on('pageerror', (error) => pageErrors.push(`${page.url()} :: ${error.message}`));
@@ -94,6 +99,9 @@ async function main() {
     const url = new URL(route.request().url());
     if (url.pathname === '/web/geek/jobs' || url.pathname === '/web/geek/job') {
       await route.fulfill({ status: 200, contentType: 'text/html; charset=utf-8', body: FIXTURE_HTML });
+    } else if (url.pathname === '/web/geek/chat' && (quick || process.argv.includes('--follow') || process.argv.includes('--audit'))) {
+      await route.fulfill({ status: 200, contentType: 'text/html; charset=utf-8',
+        body: fs.readFileSync(path.join(__dirname, 'fixtures', 'mock-chat.html'), 'utf8') });
     } else if (url.pathname === '/web/geek/chat') {
       await route.fulfill({ status: 200, contentType: 'text/html; charset=utf-8', body: `<!doctype html>
         <section style="margin-left:260px;width:600px">
@@ -130,22 +138,272 @@ async function main() {
   await panel.waitForFunction(() => document.getElementById('dailyMax').value !== '', null, { timeout: 15000 });
   await panel.screenshot({ path: path.join(ARTIFACTS, 'panel-initial.png'), fullPage: true });
 
+  if (process.argv.includes('--profiles')) {
+    await panel.click('[data-tab="roles"]');
+    await panel.screenshot({path:path.join(ARTIFACTS,'roles.png'),fullPage:true});
+    assert.match(await panel.locator('#messageText').innerText(),/OCCT/);
+    await panel.fill('#roleBody','只有我的自定义问候');
+    await panel.click('#saveRole');
+    await panel.waitForSelector('#roleStatus:not(:empty)');
+    await panel.click('#newRole');
+    await panel.fill('#roleName','工具开发');
+    await panel.fill('#roleQueries','GOAL');
+    await panel.fill('#roleKeywords','CAD开发, 工程制图');
+    await panel.fill('#roleMust','CAD');
+    await panel.fill('#roleAvoid','销售');
+    await panel.fill('#roleBody','您好，我对工具开发有兴趣。');
+    await panel.fill('#roleResume','工具方向简历');
+    await panel.fill('#sampleTitle','CAD开发');
+    assert.match(await panel.locator('#matchExplanation').innerText(),/工具开发/);
+    await panel.click('#saveRole');
+    await panel.waitForFunction(()=>document.querySelectorAll('.role-option').length===4);
+    await panel.click('[data-tab="filters"]');
+    await panel.selectOption('#roleScope',{label:'工具开发'});
+    await panel.waitForTimeout(700);
+    await panel.reload();
+    await panel.waitForFunction(()=>document.querySelector('#roleScope').value!=='');
+    const config=(await getStorage(panel)).config;
+    assert.deepEqual(S.deriveSearchKeywords(config),['GOAL']);
+    assert.equal(config.roleBook.items[0].body,'只有我的自定义问候');
+    await panel.click('#dryBtn');
+    const dry=await waitForRunFinish(panel,0,true,20000);
+    assert.equal(dry.queue[0].keyword,'GOAL');
+    assert.ok(dry.candidates.length>0 && dry.candidates.every(c=>c.direction==='工具开发'));
+    assert.equal((await readMockLog(context)).some(e=>e.type==='apply-click'),false);
+    const small=await context.newPage();
+    await small.setViewportSize({width:480,height:600});
+    await small.goto('chrome-extension://'+extensionId+'/popup/popup.html');
+    await small.waitForSelector('#untilLimitBtn:enabled');
+    await small.waitForTimeout(350);
+    await small.screenshot({path:path.join(ARTIFACTS,'workspace.png')});
+    await small.click('[data-tab="roles"]');
+    assert.equal(await small.locator('#roleBody').inputValue(),'您好，我对工具开发有兴趣。');
+    assert.ok(await small.evaluate(()=>document.querySelector('.panel-wrap').scrollWidth<=document.querySelector('.panel-wrap').clientWidth));
+    assert.deepEqual(pageErrors,[]);
+    await context.close();
+    fs.rmSync(userDataDir,{recursive:true,force:true});
+    log('PROFILES PASS');
+    return;
+  }
+
+  if (process.argv.includes('--audit')) {
+    const record = {key:'id:old', batchId:'batch',at:Date.now(),title:'CAD机械制图工程师',company:'杭州精工机械有限公司',
+      greetingText:'您好，测试话术。',greetingStatus:'待补发',follow:{contact:S.contactKey('陈女士'),state:'review',greetingClaimed:false}};
+    if (process.argv.includes('--retry')) {
+      record.follow.greetingClaimed = true;
+      record.greetingStatus = '等待送达回执';
+      record.at -= 1800000;
+    }
+    await panel.evaluate(async r=>{
+      const seen={...r,key:'id:verified',verifiedAt:Date.now()};
+      const attempted={...r,key:'id:claimed',company:'另一个公司',follow:{...r.follow,greetingClaimed:true}};
+      const other={...r,key:'id:another',batchId:'other',follow:{...r.follow,greetingClaimed:false}};
+      await chrome.storage.local.set({runState:{active:false,runId:'run',batchId:'batch',quick:true,counts:{applied:3}},
+        history:{records:[seen,attempted,other,r],daily:{},seen:{}}});
+    },record);
+    const inspect = () => panel.evaluate(r=>chrome.runtime.sendMessage({type:'REVIEW_UNCONFIRMED',runId:'run',keys:[[r.at,r.key]],supplement:false}),record);
+    const test = await inspect();
+    assert.equal(test.attempted,0);
+    const chat = context.pages().find(p=>p.url().includes('/web/geek/chat'));
+    await chat.waitForSelector('.friend-content');
+    assert.equal(await chat.evaluate(()=>window.counts.greeting),0);
+    if (!process.argv.includes('--retry')) {
+      const changeTitle = value => chat.evaluate(t=>{document.querySelector('.left-content span').textContent=t;},value);
+      await changeTitle('CAD机械制图工程师助理');
+      const mismatch = await panel.evaluate(r=>chrome.runtime.sendMessage({type:'REVIEW_UNCONFIRMED',runId:'run',
+        keys:[[r.at,r.key]],supplement:true}),record);
+      assert.equal(mismatch.attempted,0);
+      assert.equal((await getStorage(panel)).history.records.at(-1).auditNote,'会话职位名未完全匹配，未执行发送');
+      assert.equal(await chat.evaluate(()=>window.counts.greeting),0);
+      await changeTitle(record.title);
+    }
+    await panel.click('[data-tab="logs"]');
+    await panel.click('#auditMissing',{clickCount:2});
+    await panel.waitForFunction(()=>document.querySelector('#auditNote').textContent.includes('发起补发 1 次'),null,{timeout:35000});
+    log('audit', (await getStorage(panel)).history.records.at(-1).auditNote, await chat.evaluate(()=>document.hidden));
+    assert.deepEqual(await chat.evaluate(()=>window.counts),{greeting:1,resume:0,confirm:0});
+    const outcome=await inspect();
+    assert.equal(outcome.attempted,0);
+    const h=(await getStorage(panel)).history;
+    assert.ok(h.records.at(-1).verifiedAt);
+    assert.ok(h.records.at(-1).supplementedAt);
+    assert.equal(h.records[2].follow.greetingClaimed,false);
+    assert.equal(h.records[1].follow.greetingClaimed,true);
+    assert.deepEqual(pageErrors,[]);
+    await context.close();
+    fs.rmSync(userDataDir,{recursive:true,force:true});
+    log('AUDIT PASS');
+    return;
+  }
+  if (process.argv.includes('--quota')) {
+    await panel.fill('#searchKeywords','QUOTA');
+    await panel.click('[data-tab="settings"]');
+    await panel.fill('#minSeconds','1');
+    await panel.fill('#maxSeconds','1');
+    await panel.click('#untilLimitBtn');
+    const outcome = await waitForRunFinish(panel,0,false,30000);
+    log('quota',outcome.reason,outcome.counts);
+    assert.equal(outcome.reason,'daily_limit_local');
+    const events = await readMockLog(context);
+    assert.deepEqual(events.filter(r => r.type==='apply-click').map(r=>r.jobId), ['reminder','last-place']);
+    assert.equal(events.filter(r=>r.type==='quota-notice').length,1);
+    const day=(await getStorage(panel)).history.daily[S.todayKey(new Date())];
+    assert.equal(day.applied,2);
+    assert.equal(S.quotaUsed(day),150);
+    await context.close();
+    fs.rmSync(userDataDir,{recursive:true,force:true});
+    log('QUOTA PASS');
+    return;
+  }
+  if (process.argv.includes('--handoff')) {
+    await panel.fill('#searchKeywords','UNLIMITED');
+    await panel.click('[data-tab="settings"]');
+    await panel.fill('#dailyMax','2');
+    await panel.fill('#minSeconds','1');
+    await panel.fill('#maxSeconds','1');
+    await panel.click('#untilLimitBtn');
+    await panel.click('[data-tab="settings"]');
+    await panel.waitForSelector('#reloadContinue:visible');
+    const initial = (await getStorage(panel)).runState;
+    await panel.click('#reloadContinue');
+    await panel.waitForEvent('close',{timeout:30000}).catch(() => {assert.equal(panel.isClosed(),true);});
+    const until = Date.now()+20000;
+    let next;
+    while (!next && Date.now()<until) {
+      next = context.pages().find(p=>!p.isClosed() && p.url().includes('/popup/popup.html'));
+      if (!next) await new Promise(resolve=>setTimeout(resolve,250));
+    }
+    assert.ok(next);
+    const resumed = await waitForRunFinish(next,initial.startedAt,false,45000);
+    assert.equal(resumed.batchId,initial.batchId);
+    assert.equal(resumed.reason,'daily_limit_local');
+    assert.equal(resumed.counts.applied,2);
+    const events = (await readMockLog(context)).filter(r=>r.type==='apply-click');
+    assert.deepEqual(events.map(r=>r.jobId),['first','skip','second']);
+    assert.equal((await getStorage(next)).reloadTicket,undefined);
+    await context.close();
+    fs.rmSync(userDataDir,{recursive:true,force:true});
+    log('HANDOFF PASS');
+    return;
+  }
+
+  if (process.argv.includes('--until-limit')) {
+    const start = '#untilLimitBtn';
+    const filterTab = '[data-tab="filters"]';
+    const settingsTab = '[data-tab="settings"]';
+    await panel.click(settingsTab);
+    await panel.fill('#dailyMax', '0');
+    await panel.fill('#minSeconds', '1');
+    await panel.fill('#maxSeconds', '1');
+    await panel.click(filterTab);
+    await panel.fill('#searchKeywords', 'UNLIMITED, MORE, LAST');
+    await panel.waitForTimeout(500);
+    const popup = await context.newPage();
+    await popup.setViewportSize({ width: 480, height: 600 });
+    await popup.goto(`chrome-extension://${extensionId}/popup/popup.html`);
+    await popup.waitForSelector('#untilLimitBtn:enabled');
+    await popup.waitForTimeout(250);
+    assert.equal(await popup.inputValue('#quickTarget'), '5');
+    await popup.screenshot({ path: path.join(ARTIFACTS, 'until-limit.png') });
+    await popup.click(start);
+    await popup.close();
+    await panel.waitForFunction(() => !document.getElementById('stopBtn').hidden);
+    const duplicate = await panel.evaluate(() => chrome.runtime.sendMessage({type:'START_UNTIL_LIMIT'}));
+    assert.equal(duplicate.code, 'ALREADY_RUNNING');
+    const capped = await waitForRunFinish(panel, 0, false, 75000);
+    log('platform stop', capped.reason, capped.counts);
+    assert.equal(capped.source, 'until_limit');
+    assert.equal(capped.goal, 0);
+    assert.equal(capped.autoFollow, true);
+    assert.equal(capped.reason, 'platform_limit');
+    assert.equal(capped.counts.applied, 6);
+    assert.equal(capped.queueIndex, 1);
+    assert.equal(capped.configSnapshot.quickTarget, 5);
+    assert.equal((await getStorage(panel)).config.limits.dailyMax, 150);
+    const clickIds = async () => (await readMockLog(context)).filter(r=>r.type==='apply-click').map(r=>r.jobId);
+    assert.deepEqual(await clickIds(), ['first','skip','second','third','fourth','experience','fifth','sixth','quota']);
+    assert.equal(capped.mismatchRestart,1);
+    await panel.click(filterTab);
+    await panel.fill('#searchKeywords', 'ALLSEEN');
+    await panel.click(start);
+    const empty = await waitForRunFinish(panel, capped.startedAt, false, 22000);
+    log('exhausted', empty.reason, empty.counts);
+    assert.equal(empty.reason, 'search_exhausted');
+    assert.equal(empty.counts.skipped, 2);
+    assert.equal(empty.counts.applied, 0);
+    await panel.click(filterTab);
+    await panel.fill('#searchKeywords', 'LAST');
+    await panel.click(settingsTab);
+    await panel.fill('#dailyMax', '7');
+    await panel.click(start);
+    const local = await waitForRunFinish(panel, empty.startedAt, false, 22000);
+    log('local stop', local.reason, local.counts);
+    assert.equal(local.reason, 'daily_limit_local');
+    assert.equal(local.counts.applied, 1);
+    assert.equal((await clickIds()).at(-1), 'seventh');
+    assert.equal((await clickIds()).length, 10);
+    assert.equal((await getStorage(panel)).config.quickTarget, 5);
+    await panel.click(settingsTab);
+    await panel.fill('#dailyMax', '0');
+    await panel.click(start);
+    await panel.click('#stopBtn');
+    const stopped = await waitForRunFinish(panel, local.startedAt, false, 20000);
+    assert.equal(stopped.reason, 'stopped');
+    await panel.click(start);
+    const continued = await waitForRunFinish(panel, stopped.startedAt, false, 20000);
+    assert.equal(continued.batchId, stopped.batchId);
+    assert.equal(continued.reason, 'search_exhausted');
+    assert.equal(continued.counts.applied, 1);
+    await panel.click(filterTab);
+    await panel.fill('#searchKeywords', 'VERIFY, LAST');
+    await panel.click(start);
+    const challenge = await waitForRunFinish(panel, continued.startedAt, false, 16000);
+    assert.equal(challenge.reason, 'challenge');
+    assert.equal(challenge.counts.applied, 0);
+    assert.equal(challenge.queueIndex, 0);
+    assert.deepEqual((await clickIds()).slice(-2), ['seventh','extra']);
+    // 原配置为 0（过去的不限量），当天跨批次累计 149 后最多新增 1 个。
+    await panel.evaluate(async date => {
+      const {history} = await chrome.storage.local.get('history');
+      history.daily[date].applied = 149;
+      await chrome.storage.local.set({history});
+    }, S.todayKey(new Date()));
+    await panel.click(filterTab);
+    await panel.fill('#searchKeywords', 'GOAL');
+    await panel.click(start);
+    const day = await waitForRunFinish(panel, challenge.startedAt, false, 30000);
+    assert.equal(day.reason, 'daily_limit_local');
+    assert.equal(day.counts.applied, 1);
+    assert.equal((await getStorage(panel)).history.daily[S.todayKey(new Date())].applied,150);
+    const blocked = await panel.evaluate(() => chrome.runtime.sendMessage({type:'START_UNTIL_LIMIT'}));
+    assert.equal(blocked.code, 'DAILY_LIMIT');
+    log('daily boundary 149 -> 150, restart blocked');
+    assert.deepEqual(pageErrors, []);
+    await context.close();
+    fs.rmSync(userDataDir, {recursive:true,force:true});
+    log('UNTIL LIMIT PASS');
+    return;
+  }
+
   // 1) 通过真实面板填写筛选条件，触发自动保存。
-  await panel.fill('#searchKeywords', 'CAD, 机械');
+  assert.equal(await panel.isChecked('#quickMode'), true);
+  await panel.locator('label:has(#quickMode)').click();
+  await panel.fill('#searchKeywords', goal ? 'GOAL' : quick ? 'FAST' : 'CAD, 机械');
   await panel.fill('#districts', '西湖区');
   await panel.fill('#excludeDistricts', '萧山区');
-  await panel.fill('#tagsExclude', '销售, 客服');
+  await panel.fill('#tagsExclude', '销售, 客服, 硕士');
   await panel.fill('#contentExclude', '电话销售, 保险');
   await panel.fill('#resumeRules [data-role="resume-tags"]', 'CAD, 制图');
   await panel.fill('#resumeRules [data-role="resume-name"]', 'CAD方向简历');
+  if (quick || goal) await panel.locator('label:has(#quickMode)').click();
   await panel.locator('.tab[data-tab="settings"]').click();
-  await panel.fill('#dryRunMax', '20');
+  await panel.fill('#dryRunMax', quick ? '53' : '20');
   await panel.fill('#minSeconds', '1');
   await panel.fill('#maxSeconds', '2');
   await panel.fill('#maxScrollAttempts', '2');
   await panel.waitForFunction(() => document.getElementById('saveStatus').textContent.includes('已自动保存'), null, { timeout: 8000 });
   let stored = await getStorage(panel);
-  assert.equal(stored.config.search.keywords.includes('CAD'), true);
+  assert.equal(stored.config.search.keywords.includes(goal ? 'GOAL' : quick ? 'FAST' : 'CAD'), true);
   assert.equal(stored.config.filters.tags.exclude.includes('销售'), true);
   assert.equal(stored.config.filters.location.excludeDistricts.includes('萧山区'), true);
   assert.equal(stored.config.filters.resume.rules[0].resumeName, 'CAD方向简历');
@@ -153,6 +411,168 @@ async function main() {
   assert.equal(stored.config.filters.content.include.length, 0);
   assert.match(await panel.locator('#saveStatus').innerText(), /已自动保存/);
   await setHiddenDelays(panel);
+  if (goal) {
+    assert.deepEqual(stored.config.degrees, ['本科', '大专']);
+    assert.equal(stored.config.quickTarget, 5);
+    await panel.click('#dryBtn');
+    const scan = await waitForRunFinish(panel, 0, true, 30000);
+    assert.equal(scan.candidates.length, 9);
+    const ids = ['goal-2', 'goal-4', 'goal-6', 'goal-7', 'goal-9'];
+    await panel.evaluate(async ids => {
+      const {runState} = await chrome.storage.local.get('runState');
+      runState.candidates = runState.candidates.filter(r => ids.includes(r.jobId)).map(({jobId, searchUrl, ...rest})=>rest);
+      runState.counts.matched = ids.length;
+      await chrome.storage.local.set({runState});
+    }, ids);
+    await panel.reload();
+    await panel.click('[data-tab="logs"]');
+    await panel.fill('#legacyLinks', ids.map(id => 'https://www.zhipin.com/job_detail/' + id + '.html').join('\n'));
+    await panel.click('#applyList');
+    const batch = await waitForRunFinish(panel, scan.startedAt, false, 80000);
+    log('fixed set', batch.reason, batch.counts);
+    assert.equal(batch.reason, 'goal_met');
+    const clicks = async () => (await readMockLog(context)).filter(e=>e.type==='apply-click').map(e=>e.jobId);
+    assert.deepEqual(await clicks(), ids);
+    await panel.evaluate(async () => {
+      const {runState} = await chrome.storage.local.get('runState');
+      runState.pool.push({...runState.pool[0], title:'CAD开发8', jobId:'goal-8'});
+      runState.reason = 'search_exhausted';
+      await chrome.storage.local.set({runState});
+    });
+    await panel.reload();
+    await panel.click('[data-tab="filters"]');
+    await panel.fill('#quickTarget','6');
+    await panel.click('[data-tab="logs"]');
+    await panel.click('#applyList');
+    const retried = await waitForRunFinish(panel,batch.startedAt,false,40000);
+    assert.equal(retried.counts.applied,6);
+    assert.deepEqual(await clicks(), [...ids,'goal-8']);
+    await panel.click('[data-tab="filters"]');
+    await panel.fill('#quickTarget','2');
+    await panel.click('#startBtn');
+    const run = await waitForRunFinish(panel, retried.startedAt, false, 60000);
+    log('automatic goal',run.reason,run.counts);
+    assert.equal(run.reason,'goal_met');
+    assert.equal(run.counts.applied,2);
+    assert.deepEqual(await clicks(), [...ids, 'goal-8','goal-1','goal-3','goal-5']);
+    assert.deepEqual(pageErrors, []);
+    await context.close();
+    fs.rmSync(userDataDir, {recursive:true,force:true});
+    log('GOAL PASS');
+    return;
+  }
+  if (quick) {
+    assert.equal(stored.config.quickMode, true);
+    const active = () => panel.evaluate(async () => (await chrome.tabs.query({active:true,currentWindow:true}))[0].url);
+    await panel.bringToFront();
+    const focused = await active();
+    const started = Date.now();
+    await panel.click('#dryBtn');
+    const scan = await waitForRunFinish(panel, 0, true, 18000);
+    log('quick scan', scan.counts, 'ms', Date.now() - started);
+    assert.equal(await active(), focused);
+    assert.equal(scan.quick, true);
+    assert.equal(scan.counts.scanned, 53);
+    assert.equal(scan.counts.matched, 1);
+    assert.equal(scan.candidates[0].experience, '1~3年');
+    assert.equal(scan.candidates[0].education, '本科');
+    assert.deepEqual(scan.candidates[0].skills, ['CAD']);
+    assert.equal(await panel.locator('#candidateRows td').count(), 6);
+    assert.equal((await getStorage(panel)).history.records.length, 0);
+    const dryLog = await readMockLog(context);
+    assert.equal(dryLog.some(r => ['open', 'apply-click'].includes(r.type)), false);
+    await panel.screenshot({ path: path.join(ARTIFACTS, 'quick-list.png'), fullPage: true });
+    await panel.bringToFront();
+    await panel.click('#startBtn');
+    const done = await waitForRunFinish(panel, scan.startedAt, false, 30000);
+    log('quick apply', done.counts, done.reason);
+    assert.equal(done.autoFollow, true);
+    assert.equal(done.counts.applied, 1);
+    assert.equal(await active(), focused);
+    const actions = await readMockLog(context);
+    assert.deepEqual(actions.filter(row => row.type === 'open').map(r => r.jobId), ['cad-001']);
+    assert.deepEqual(actions.filter(row => row.type === 'apply-click').map(r => r.jobId), ['cad-001']);
+    await panel.waitForFunction(() => document.querySelector('#followList').textContent.includes('等待招聘方文字回复'), null, {timeout:15000});
+    assert.match(await panel.locator('#batchSummary').innerText(), /话术有回执 1/);
+    const chat = context.pages().find(p => p.url().includes('/web/geek/chat'));
+    assert.equal(await chat.evaluate(() => window.counts.greeting), 1);
+    await panel.getByRole('button', {name:'停止跟进'}).click();
+    await panel.waitForFunction(() => document.querySelector('#followList').hidden);
+    await chat.evaluate(() => window.addReply('请发送简历'));
+    await panel.waitForTimeout(2400);
+    assert.equal(await chat.evaluate(() => window.counts.resume), 0);
+    assert.deepEqual(pageErrors, []);
+    await context.close();
+    fs.rmSync(userDataDir, { recursive: true, force: true });
+    log('QUICK PASS');
+    return;
+  }
+  if (process.argv.includes('--follow')) {
+    const newest = process.argv.includes('--newest');
+    if (newest) {
+      await panel.locator('[data-tab="filters"]').click();
+      await panel.fill('#resumeRules [data-role="resume-name"]', '');
+      await panel.check('#useNewestResume');
+      await panel.waitForTimeout(650);
+    }
+    await panel.locator('[data-tab="logs"]').click();
+    await panel.locator('#singleBox summary').click();
+    await panel.fill('#singleUrl', 'https://www.zhipin.com/job_detail/cad-001.html');
+    await panel.click('#previewOne');
+    const preview = await waitForRunFinish(panel, 0, true, 16000);
+    assert.equal(preview.reason, 'single_ready');
+    assert.equal(preview.single.contact, S.contactKey('陈女士'));
+    assert.equal(context.pages().some(p => p.url().includes('/web/geek/chat')), false);
+    await panel.check('#followOne');
+    await panel.click('#applyOne', { clickCount: 2 });
+    const result = await waitForRunFinish(panel, preview.startedAt, false, 16000);
+    assert.equal(result.reason, 'single_done');
+    const latest = async () => (await getStorage(panel)).history.records.at(-1);
+    log('auto follow enabled', result.autoFollow);
+    const wait = async state => {
+      const start = Date.now();
+      let last;
+      while (Date.now() - start < 20000) {
+        const current = (await latest()).follow;
+        if (last !== current?.note) log('follow', current);
+        last = current?.note;
+        if (current?.state === state) return;
+        if (!current || current.state === 'review') break;
+        await panel.waitForTimeout(300);
+      }
+      log(context.pages().map(page => page.url()), pageErrors);
+      throw new Error('未到达跟进状态 ' + state);
+    };
+    await wait('waiting');
+    assert.match(await panel.locator('#receiptStatus').innerText(), /送达/);
+    const chat = context.pages().find(p => p.url().includes('/web/geek/chat'));
+    const counts = () => chat.evaluate(() => window.counts);
+    assert.deepEqual(await counts(), { greeting: 1, resume: 0, confirm: 0 });
+    assert.equal((await latest()).greetingStatus, '会话核验：送达');
+    assert.equal(await chat.locator('#outgoing').innerText(), (await latest()).greetingText.replace(/\n/g, ' '));
+    await chat.evaluate(value => { window.expectedResume = value; }, newest ? '默认简历' : 'CAD方向简历');
+    await panel.screenshot({ path: path.join(ARTIFACTS, 'follow-wait.png'), fullPage: true });
+    await chat.evaluate(() => window.addReply('系统消息', true));
+    await panel.waitForTimeout(2200);
+    assert.equal((await counts()).resume, 0);
+    await chat.evaluate(() => { document.querySelector('.toolbar-btn').classList.add('unable'); window.addReply('您好，请发送简历'); });
+    await panel.waitForTimeout(2400);
+    assert.equal((await counts()).resume, 0);
+    await chat.evaluate(() => { document.querySelector('.toolbar-btn').classList.remove('unable'); window.addReply('谢谢'); });
+    await wait('done');
+    assert.equal((await latest()).resumeName, newest ? '默认简历' : 'CAD方向简历');
+    assert.match((await latest()).resumeStatus, /已看到/);
+    assert.deepEqual(await counts(), { greeting: 1, resume: 1, confirm: 1 });
+    await chat.evaluate(() => window.addReply('重复回复'));
+    await panel.waitForTimeout(2000);
+    assert.deepEqual(await counts(), { greeting: 1, resume: 1, confirm: 1 });
+    assert.equal((await getStorage(panel)).history.records.length, 1);
+    assert.deepEqual(pageErrors, []);
+    await context.close();
+    fs.rmSync(userDataDir, { recursive: true, force: true });
+    log('FOLLOW PASS');
+    return;
+  }
   if (process.argv.includes('--single')) {
     await panel.locator('[data-tab="logs"]').click();
     await panel.locator('#singleBox summary').click();
@@ -301,7 +721,7 @@ async function main() {
   await panel.locator('.tab[data-tab="filters"]').click();
   await panel.fill('#searchKeywords', '机械');
   await panel.locator('.tab[data-tab="settings"]').click();
-  if (!(await panel.isChecked('#enabled'))) await panel.locator('label.switch').click();
+  if (!(await panel.isChecked('#enabled'))) await panel.locator('label:has(#enabled)').click();
   await panel.fill('#scheduleTime', '09:30');
   await panel.waitForTimeout(800);
   stored = await getStorage(panel);
@@ -337,7 +757,7 @@ async function main() {
   await panel.locator('.tab[data-tab="filters"]').click();
   await panel.fill('#searchKeywords', 'LIMIT');
   await panel.locator('.tab[data-tab="settings"]').click();
-  if (await panel.isChecked('#enabled')) await panel.locator('label.switch').click();
+  if (await panel.isChecked('#enabled')) await panel.locator('label:has(#enabled)').click();
   await panel.waitForTimeout(800);
   await panel.evaluate(async () => {
     const stored = await chrome.storage.local.get('config');

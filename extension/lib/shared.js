@@ -69,29 +69,7 @@
     '前端', 'Java', '产品经理', '销售', '客服', '保险', '电话销售', '猎头',
   ]);
 
-  const GREETINGS = Object.freeze({
-    ai: { label: 'AI 工作流', body: '您好，熟练搭建Claude CLI+DeepSeek V4 Pro API开发工作流，借助Codex标准化提示词，梳理业务需求生成高利用率Prompt，优化Token消耗、降低调用成本；掌握MCP、AI Skill开发，开源AI工具实践沉淀至GitHub，梳理完整工作流迭代文档，持续跟进大模型技术动态，精通大模型基础原理与工程落地流程。',
-      short: '您好，我用 Claude CLI、DeepSeek V4 Pro API 和 Codex 搭建开发工作流，做过 MCP、AI Skill 和提示词优化。' },
-    qt: { label: 'C++ / Qt / OCCT', body: '您好，我的第一段实习从事c++ Qt+OCCT工业切割三维工具开发。第一阶段熟悉几何库，练习实体、线框基础几何操作；第二阶段进行业务功能开发，完成STEP模型导入、孔与轮廓提取、切割路径、曲线等分、法线可视化，处理多孔倒角异形模型边界，开发管材法线、割缝补偿，用路径偏移补偿激光切割误差；第三阶段自研封装层，借助AI辅助逆向研读OCCT源码，校验底层几何逻辑，优化算法与Qt三维视图交互。',
-      short: '您好，我用 C++、Qt 和 OCCT 开发过工业切割三维工具，负责 STEP 导入、轮廓提取、切割路径和割缝补偿。' },
-    cad: { label: 'C# / AutoCAD', body: '您好，我的第二段实习参与连锁餐饮AutoCAD施工图插件C# 开发。落地工作流：真实DWG预演→规则确认→Codex实现→工程接入→宿主复验。基于DWG与手绘稿提炼几何规则，由Codex生成修改代码后接入工程；复验阶段做样本校验：墙体外尺手绘5条总尺测点全部吻合；双层目录核验38项双层、36项单层图纸编号回写；道具索引画法55种扩至70种，按层高切换灯带，完成24处道具核验。流程拦截回归问题，缩减人工核对，提升迭代验收效率，三项功能全部交付。',
-      short: '您好，我用 C# 开发过连锁餐饮 AutoCAD 施工图插件，在真实 DWG 中完成了墙体标注、图纸编号回写和道具索引核验。' },
-  });
-  const CLOSING = "具体实习经历也有这方面的，可以同意后发您。\n并且这边两个实习的项目我都制作成了演示视频，进一步沟通后可以发您";
-
-  // 同一技术词在同一来源只计一次。公司信息只能辅助判断，不单独触发话术。
-  const SIGNALS = {
-    ai: [[5, /大模型|生成式人工智能|人工智能|\b(?:llms?|aigc|agent[s]?|rag|mcp)\b|智能体/],
-      [4, /\bai\b|ai编程|ai应用|ai工作流|提示词|\bprompt[s]?\b/],
-      [3, /claude|deepseek|codex|langchain|dify|gpt/]],
-    qt: [[6, /\b(?:occt|occ|open\s*cascade|qt[456]?|qml)\b|几何内核|几何库/],
-      [4, /c\+\+|\bcpp\b(?=\s*(?:软件|程序|工程师|开发|编程|语言))|激光切割|割缝补偿|切割路径/],
-      [2, /三维建模|三维几何|三维图形|opengl/]],
-    cad: [[6, /autocad|\b(?:dwg|objectarx|autolisp)\b|天正/],
-      [4, /c#|csharp|\.net\b|施工图/],
-      [2, /\bcad\b|机械制图|图纸编号/]],
-  };
-
+  const profiles = typeof module !== 'undefined' && module.exports ? require('./profiles.js') : globalThis.BossProfiles;
   function unrelatedSearchHit(job, keyword) {
     const title = norm(job.title);
     if (norm(keyword) === 'qt' && /招聘专员|招聘顾问|网约车司机/.test(title)) {
@@ -106,38 +84,33 @@
     return '';
   }
 
-  function chooseGreeting(job, includeClosing = true, maxLength = Infinity) {
-    const sources = [job.title, (job.tags || []).join(' '), job.content, [job.company, job.companyIntro].join(' ')]
-      .map(value => String(value || '').normalize('NFKC').toLowerCase());
-    if (/招聘专员|招聘顾问|网约车司机/.test(sources[0])) return null;
-    if (/\bcpp\b/.test(sources[0]) && /开发|软件|编程|^cpp$/.test(sources[0])) sources[0] += ' c++';
-    const choices = [];
-    for (const [id, rules] of Object.entries(SIGNALS)) {
-      let score = 0;
-      const hits = new Set();
-      for (const [index, source] of sources.entries()) {
-        if (index === 3 && !score) break;
-        for (const [weight, pattern] of rules) {
-          const hit = source.match(pattern);
-          if (!hit) continue;
-          score += index === 3 ? 1 : weight * [5, 2, 1][index];
-          hits.add(hit[0]);
-        }
-      }
-      if (score) choices.push({ id, score, hits: [...hits] });
-    }
-    choices.sort((a, b) => b.score - a.score);
-    const best = choices[0];
-    if (!best || best.score === choices[1]?.score) return null;
-    const { label, body, short } = GREETINGS[best.id];
-    const variants = includeClosing
-      ? [body + '\n' + CLOSING, body, short + ' 两段实习均有演示视频，方便的话可以发您。', short]
-      : [body, short];
-    const text = variants.find(value => value.length <= maxLength);
-    return text ? { id: best.id, label, hits: best.hits, text, shortened: text !== variants[0] } : null;
+  const chooseGreeting = profiles.choose;
+
+  // 只保存称呼的本地匹配值，不把招聘者姓名写入日志或投递记录。
+  function contactKey(value) {
+    const text = String(value || '').normalize('NFKC');
+    const names = new Set([...text.matchAll(/(?:^|[\s·|])([\u3400-\u9fff]{1,3}(?:女士|先生|老师))(?=$|[\s·|]|刚刚|今日|在线|活跃|本周|本月|\d)/gu)].map(m => m[1]));
+    return names.size === 1 ? fnv1a([...names][0]) : '';
+  }
+
+  // 仅用于招聘方姓名节点。全名必须独立出现，不能从职位介绍或公司名称中截取。
+  function displayContactKey(value) {
+    const text = cleanText(value).normalize('NFKC');
+    if (/^(?:刚刚|今日|今天|本周|本月|本年)?活跃$/.test(text)) return '';
+    const match = text.match(/^([\u3400-\u9fff]{2,5}?)(?:\s*(?:在线|活跃|刚刚活跃|今天活跃|今日活跃|本周活跃|本月活跃|\d+(?:分钟|小时|天|周|月)(?:前|内)活跃))?$/u);
+    if (!match || /^(在线|活跃|今天活跃|今日活跃|本周活跃|本月活跃|刚刚活跃|招聘者|人事经理|人事专员|招聘专员|招聘经理)$/.test(match[1])) return '';
+    return contactKey(match[1]) || 'name-' + fnv1a(match[1]);
+  }
+
+  function sameContact(text, key) {
+    return Boolean(key) && (key.startsWith('name-') ? displayContactKey(text) : contactKey(text)) === key;
   }
 
   const DEFAULT_CONFIG = Object.freeze({
+    quickTarget: 5,
+    degrees: ['本科', '大专'],
+    quickMode: true,
+    autoFollow: false,
     greeting: { mode: 'auto', includeClosing: true },
     version: 1,
     enabled: false,
@@ -273,13 +246,19 @@
     }));
     if (!rules.length) rules = [{ tags: [], resumeName: '' }];
 
-    const dailyMax = clampInt(rawLimits.dailyMax, 0, 500, DEFAULT_CONFIG.limits.dailyMax);
+    // 旧设置 0 表示无本地上限，迁移为用户指定的单日总额度，保留更低的自定值。
+    const dailyMax = clampInt(rawLimits.dailyMax, 0, 150, DEFAULT_CONFIG.limits.dailyMax) || 150;
     const resumeRequireDefault = typeof rawResume.requireMatch === 'boolean' ? rawResume.requireMatch : true;
     const resumeUseNewest = typeof rawResume.useNewest === 'boolean' ? rawResume.useNewest : false;
 
     return {
       version: 1,
       enabled: typeof src.enabled === 'boolean' ? src.enabled : DEFAULT_CONFIG.enabled,
+      quickMode: src.quickMode !== false,
+      roleBook: profiles.normalize(src.roleBook),
+      quickTarget: clampInt(src.quickTarget, 1, 500, 5),
+      degrees: Array.isArray(src.degrees) ? ['本科', '大专', '学历不限'].filter(x => src.degrees.includes(x)) : ['本科', '大专'],
+      autoFollow: src.autoFollow === true,
       greeting: {
         mode: ['strict', 'preview'].includes(src.greeting?.mode) ? src.greeting.mode : 'auto',
         includeClosing: src.greeting?.includeClosing !== false,
@@ -329,6 +308,9 @@
 
   function deriveSearchKeywords(config) {
     const cfg = normalizeConfig(config);
+    if (cfg.roleBook.selected) {
+      return cfg.roleBook.items.find(r => r.id === cfg.roleBook.selected && r.enabled)?.queries.slice() || [];
+    }
     if (cfg.search.keywords.length) return cfg.search.keywords.slice();
     const out = [];
     const seen = new Set();
@@ -388,6 +370,8 @@
 
   function validateConfigForRun(input) {
     const cfg = normalizeConfig(input);
+    const message = profiles.validate(cfg.roleBook);
+    if (message) return { ok:false, message };
     const keywords = deriveSearchKeywords(cfg);
     if (!keywords.length) {
       return {
@@ -542,7 +526,11 @@
     if (contentExRes.hits.length) reasons.push(`岗位内容命中排除词「${contentExRes.hits.join('、')}」`);
 
     const resumeText = [title, tags.join(' '), content].join('\n');
-    const resumePick = pickResumeProfile(job, cfg, resumeText);
+    const candidate = profiles.choose(job, cfg.greeting.includeClosing, Infinity, cfg.roleBook, job.quick === true);
+    if (cfg.roleBook.selected && !candidate) reasons.push('未命中所选岗位方案');
+    const resumePick = candidate?.resume ?
+      {matched:true, profile:{resumeName:candidate.resume, matchedTags:candidate.hits, ruleIndex:-1}} :
+      pickResumeProfile(job, cfg, resumeText);
     const hasResumeTagRules = cfg.filters.resume.rules.some((rule) => rule.tags.length > 0);
     if (hasResumeTagRules && !resumePick.matched && cfg.filters.resume.requireMatch) {
       reasons.push(`未命中任何简历标签（${cfg.filters.resume.rules.flatMap((r) => r.tags).join('、')}）`);
@@ -562,6 +550,67 @@
       matchedContent: contentRes.hits,
       resumeMatched: resumePick.matched,
     };
+  }
+
+  // 卡片未写年限的正式岗保留；明确要求 3 年起步的跳过。
+  function cardQualifications(title, labels, cardText = '') {
+    const tags = [...new Set(labels.map(cleanText).filter(Boolean))];
+    const text = [title, ...tags, cardText].join(' ').normalize('NFKC');
+    const range = text.match(/(?:^|[^\d])((\d{1,2})\s*年?\s*[-~—–至到]\s*(\d{1,2})\s*年)/);
+    const year = text.match(/(?:^|[^\d])((\d{1,2}|[一二两三四五六七八九十])\s*年\s*(?:及?以上|及?以下|以内|起步|起|\+|经验)?)/);
+    const label = text.match(/在校生|实习生?|校招|应届(?:毕业)?生?|经验不限|不限经验|无经验要求|[0-9]+天\s*\/\s*周/);
+    const degreePattern = /博士|硕士|研究生|本科|大专|专科|中专|高中|初中|学历不限|不限学历/;
+    const education = (tags.join(' ').match(degreePattern) || text.match(degreePattern))?.[0];
+    const experience = cleanText(range?.[1] || year?.[1] || label?.[0] || '');
+    const number = year?.[2]?.replace('两', '二');
+    const minimum = range ? Number(range[2]) : /以下|以内/.test(experience) ? 0 :
+      Number(number) || '零一二三四五六七八九十'.indexOf(number);
+    const skills = tags.filter(t => !/年|学历|博士|硕士|本科|大专|中专|高中|初中|研究生|专科|经验不限|实习|校招|应届|天\/周|个月|双休|五险|公积金|补贴|团建|节日福利|包吃|包住/.test(t));
+    return { experience, education: education === '专科' ? '大专' : education === '不限学历' ? '学历不限' : education || '', skills, senior: minimum >= 3 };
+  }
+
+  function quickReject(info, cfg, seen, keyword) {
+    if (!cfg.degrees.includes(info.education)) return '学历不符或未注明（' + (info.education || '未知') + '）';
+    if (info.senior) return '要求 ' + info.experience;
+    return getPrefilterReject(info, cfg, seen) || unrelatedSearchHit(info, keyword);
+  }
+
+  // 用试筛快照锁定本轮可联系的职位。旧版未保存 ID 时，只接受逐行补齐的职位链接。
+  function candidatePool(run, previewId, links, queue) {
+    if (!run.quick || run.active || run.runId !== previewId) return null;
+    const rows = run.dryRun ? run.candidates : run.pool;
+    if (!rows?.length || rows.length > 200) return null;
+    const urls = String(links || '').split(/\s+/).filter(Boolean);
+    if (rows.some(row => !row.jobId) && (urls.length !== rows.length || run.queueIndex !== 0)) return null;
+    const pool = [];
+    for (const [index, row] of rows.entries()) {
+      const jobId = row.jobId || urls[index]?.match(/^https:\/\/www\.zhipin\.com\/job_detail\/([\w~-]+)\.html(?:[?#].*)?$/)?.[1];
+      const searchUrl = row.searchUrl || run.queue[0]?.url;
+      if (!row.title || !row.company || !jobId || !queue.some(q => q.url === searchUrl) ||
+          pool.some(p => p.jobId === jobId)) return null;
+      pool.push({ jobId, title: row.title, company: row.company, area: row.area, education: row.education,
+        experience: row.experience, skills: row.skills || [], searchUrl });
+    }
+    return pool;
+  }
+
+  function poolMatches(row, info) {
+    return row.jobId === info.jobId && ['title', 'company', 'area'].every(k => norm(row[k]) === norm(info[k]));
+  }
+
+  function quickConfig(input) {
+    const cfg = normalizeConfig(input);
+    cfg.filters.content = { include: [], exclude: [], mode: 'any' };
+    cfg.filters.activeWithinDays = 0;
+    cfg.filters.location.addressInclude = [];
+    cfg.filters.location.addressExclude = [];
+    cfg.filters.skipHeadhunter = false;
+    cfg.greeting.mode = 'auto';
+    return cfg;
+  }
+
+  function quickGreeting(info, includeClosing, limit, book) {
+    return profiles.choose(info, includeClosing, limit, book, true);
   }
 
   function getPrefilterReject(jobInput, config, seen) {
@@ -632,6 +681,115 @@
     return { applied: 0, skipped: 0, failed: 0, matched: 0 };
   }
 
+  function parseQuotaNotice(text) {
+    const m = norm(text).match(/(?:温馨提示)?您?(?:今天|今日)已与(\d{1,3})位boss沟通[,，]?还剩(\d{1,3})次沟通机会(?:哦)?[!。~]?(?:好|好的|我知道了)?/);
+    if (!m) return null;
+    const used = Number(m[1]), remaining = Number(m[2]);
+    if (used + remaining > 150 || used + remaining === 0) return null;
+    return { used, remaining };
+  }
+
+  function quotaUsed(daily) {
+    return (Number(daily.applied) || 0) + (Number(daily.quotaOffset) || 0) + (daily.reservations?.length || 0);
+  }
+
+  function reconcileQuota(daily, notice) {
+    daily.quotaOffset = Math.max(daily.quotaOffset || 0, 150 - notice.remaining - daily.applied);
+    delete daily.reservations;
+  }
+
+  // 沟通点击后超时，只预留名额。目标始终由 seen 去重，绝不当作成功记录。
+  function reserveTimeout(run, history, today) {
+    if (run?.active || run?.dryRun || run?.source !== 'until_limit' || run?.reason !== 'unconfirmed' ||
+        !run.message?.startsWith('点击“立即沟通”后未收到 BOSS 的成功反馈，可能页面较慢或按钮未生效') ||
+        todayKey(new Date(run.finishedAt)) !== today) return false;
+    const pending = Object.entries(history.seen).filter(([,v]) => v.status === 'pending' &&
+      v.at >= run.startedAt && v.at <= run.finishedAt && run.finishedAt - v.at < 60000);
+    if (pending.length !== 1) return false;
+    const day = ensureDaily(history,today);
+    day.reservations = [...new Set([...(day.reservations || []),pending[0][0]])];
+    return true;
+  }
+
+  function interruptedByReminder(run) {
+    return run?.reason === 'unknown_modal' && parseQuotaNotice(run.message)?.remaining > 0;
+  }
+
+  function isExperienceNotice(text) {
+    return norm(text) === norm('工作经历不匹配 您的工作经历与该岗位要求不匹配，得到回复的概率较低，建议您选择其他职位沟通。 个人中心');
+  }
+
+  function interruptedByMismatch(run) {
+    if (run?.reason !== 'soft_warning_action_required') return false;
+    const notice = run.message?.match(/^BOSS 的匹配度提醒弹窗没有“选择其他职位\/关闭”按钮，已安全停止：(.+) 该职位已标为待核实，不自动重试。$/);
+    return !!notice && isExperienceNotice(notice[1]);
+  }
+
+  function followActive(record) {
+    return ['queued', 'checking', 'waiting'].includes(record?.follow?.state);
+  }
+
+  function unverifiedRows(history, run) {
+    const batch = run?.batchId || run?.runId;
+    if (!batch || run.dryRun) return [];
+    return (history?.records || []).filter(r => (r.batchId || r.runId) === batch &&
+      !r.verifiedAt && r.greetingText && r.follow?.contact && r.follow.state !== 'stopped' &&
+      !['手动标记已处理','会话核验：送达','会话核验：已送达','会话核验：已读'].includes(r.greetingStatus));
+  }
+
+  function onlyDefaultGreeting(view) {
+    return view?.firstContact === true && !!view.initialKey &&
+      view.canWrite && !view.match && !view.draft && !view.refused && !view.reply && !view.hasResume;
+  }
+
+  function maySupplement(record, view, previous, now = Date.now()) {
+    if (!onlyDefaultGreeting(view) || !record.follow || record.verifiedAt || record.supplementedAt ||
+        record.follow.state === 'stopped' || record.follow.resumeClaimed) return false;
+    if (record.follow.greetingClaimed === false) return record.greetingStatus === '待补发';
+    return Boolean(record.greetingStatus === '等待送达回执' && record.follow.state === 'review' &&
+      now - record.at >= 10*60000 && previous?.differentDocument && onlyDefaultGreeting(previous.view) &&
+      previous.view.initialKey === view.initialKey);
+  }
+
+  function canResumeAfterReload(ticket, run, config, now) {
+    return Boolean(ticket && run && ticket.runId === run.runId && ticket.batchId === run.batchId &&
+      ticket.createdAt <= now && now - ticket.createdAt < 60000 &&
+      todayKey(new Date(run.startedAt)) === todayKey(new Date(now)) &&
+      !run.active && (run.reason === 'stopped' || interruptedByReminder(run)) && !run.dryRun && run.source === 'until_limit' &&
+      JSON.stringify(quickConfig(config)) === JSON.stringify(quickConfig(run.configSnapshot)));
+  }
+
+  function followPriority(record) {
+    const f = record.follow;
+    if (f.state === 'waiting') return 3;
+    if (f.greetingClaimed) return 1;
+    return f.misses > 1 ? 2 : 0;
+  }
+
+  // 聊天页仅提供当前可见状态。发送意图在后台生成，并在点击前写入本机记录。
+  function followDecision(record, view) {
+    const f = record.follow;
+    if (!followActive(record)) return { state: f?.state || 'off', note: f?.note || '' };
+    if (view.refused) return { state: 'stopped', note: '对方表示不需要或不合适，已停止' };
+    if (view.hasResume || record.resumeName) {
+      if (view.match || f.greetingClaimed) return { state: 'done', note: '已有简历发送记录，不再发送' };
+    }
+    if (!view.match) {
+      if (f.greetingClaimed) return { state: 'review', note: '话术已尝试提交，未核对到相同文字，不自动重试' };
+      if (view.draft) return { state: 'review', note: '聊天框已有草稿，未覆盖' };
+      if (!view.firstContact) return { state: 'review', note: '无法确定是首次沟通，未补发' };
+      if (!view.canWrite) return { state: 'queued', note: '等待目标会话输入框可用' };
+      return { action: 'greeting', state: 'checking', note: '核对通过，正在补发交流词' };
+    }
+    if (f.resumeClaimed) return { state: 'review', note: '简历已尝试提交，请核对附件回执，不自动重试' };
+    if (!view.receipt) return { state: 'checking', note: '已找到相同交流词，等待送达回执' };
+    if (!view.reply) return { state: 'waiting', note: '话术已送达，等待招聘方文字回复' };
+    if (!view.available) return { state: 'waiting', note: '已检测到回复，等待发简历按钮开放' };
+    if (!record.configuredResume && !f.newest) return { state: 'review', note: '未指定简历或第一份简历选项，未发送' };
+    if (view.draft) return { state: 'review', note: '聊天框已有草稿，请先核对会话' };
+    return { action: 'resume', state: 'checking', note: '招聘方已回复，正在核对简历' };
+  }
+
   function normalizeHistory(input) {
     const src = isObject(input) ? input : {};
     const daily = {};
@@ -640,6 +798,8 @@
         if (!/^\d{4}-\d{2}-\d{2}$/.test(date) || !isObject(data)) continue;
         daily[date] = {
           applied: Math.max(0, Number(data.applied) || 0),
+          ...(data.quotaOffset > 0 ? { quotaOffset: Number(data.quotaOffset) } : {}),
+          ...(Array.isArray(data.reservations) ? { reservations: [...new Set(data.reservations.filter(x=>typeof x==='string'))] } : {}),
           skipped: Math.max(0, Number(data.skipped) || 0),
           failed: Math.max(0, Number(data.failed) || 0),
           matched: Math.max(0, Number(data.matched) || 0),
@@ -750,7 +910,7 @@
       ...base,
       ...src,
       counts: base.counts,
-      queue: Array.isArray(src.queue) ? src.queue.filter(isObject).slice(0, 80) : [],
+      queue: Array.isArray(src.queue) ? src.queue.filter(isObject) : [],
       logs: Array.isArray(src.logs) ? src.logs.slice(-MAX_LOGS) : [],
     };
   }
@@ -763,6 +923,10 @@
     const run = normalizeRunState(runInput);
     const c = run.counts || {};
     const parts = [`扫描 ${c.scanned || 0}`, `匹配 ${c.matched || 0}`];
+    if (run.source === 'until_limit' && run.queue.length) {
+      parts.unshift('搜索 ' + (run.queueIndex + 1) + '/' + run.queue.length);
+    }
+    if (run.goal) parts.unshift('本轮沟通 ' + c.applied + '/' + run.goal);
     if (run.dryRun) parts.push(`成功跳过点击（试运行）`);
     else parts.push(`成功 ${c.applied || 0}`, `跳过 ${c.skipped || 0}`, `失败 ${c.failed || 0}`);
     return parts.join(' · ');
@@ -780,6 +944,16 @@
         a.searchParams.get('city') === b.searchParams.get('city')
       );
     } catch (_error) {
+      return false;
+    }
+  }
+
+  function requiresVerification(url) {
+    try {
+      const u = new URL(url);
+      return u.searchParams.has('_security_check') || u.searchParams.get('code') === '35' ||
+        /\/web\/passport\/|\/verify\.html|\/web\/user\/login/i.test(u.pathname);
+    } catch {
       return false;
     }
   }
@@ -807,7 +981,24 @@
     CITY_MAP,
     TAG_SUGGESTIONS,
     DEFAULT_CONFIG,
+    profiles,
     chooseGreeting,
+    cardQualifications,
+    quickConfig,
+    quickReject,
+    candidatePool,
+    poolMatches,
+    quickGreeting,
+    contactKey,
+    displayContactKey,
+    sameContact,
+    followActive,
+    unverifiedRows,
+    maySupplement,
+    onlyDefaultGreeting,
+    canResumeAfterReload,
+    followPriority,
+    followDecision,
     unrelatedSearchHit,
     deepClone,
     norm,
@@ -828,6 +1019,13 @@
     todayKey,
     nextOccurrence,
     freshDaily,
+    quotaUsed,
+    reserveTimeout,
+    parseQuotaNotice,
+    reconcileQuota,
+    interruptedByReminder,
+    isExperienceNotice,
+    interruptedByMismatch,
     normalizeHistory,
     ensureDaily,
     incrementDaily,
@@ -842,6 +1040,7 @@
     summarizeRun,
     urlMatchesJobQuery,
     isBossJobUrl,
+    requiresVerification,
     csvEscape,
   };
 });

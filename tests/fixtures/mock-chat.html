@@ -1,0 +1,61 @@
+<!doctype html>
+<meta charset="utf-8">
+<style>
+  aside {float:left;width:220px} main {margin-left:250px;width:680px}
+  .im-list {height:310px;overflow:auto} #chat-input {min-height:60px;border:1px solid #888}
+  .toolbar-btn {display:block;width:90px}
+</style>
+<aside>
+  <div class="friend-content"><span>李女士</span><span>杭州精工机械有限公司</span></div>
+  <div class="friend-content" id="target"><span>陈女士</span><span>杭州精工机械有限公司</span></div>
+</aside>
+<main hidden>
+  <span>陈女士</span> <span>杭州精工机械有限公司</span>
+  <div class="left-content"><span>CAD机械制图工程师</span></div>
+  <ul class="im-list">
+    <li class="message-item item-myself"><span class="message-status">送达</span><div class="text-content">平台默认招呼</div></li>
+    <li class="message-item item-friend"><div class="message-card-top-title">提示卡片</div></li>
+  </ul>
+  <div class="toolbar-btn"><span>发简历</span></div>
+  <div contenteditable="true" id="chat-input"></div>
+  <button id="send">发送</button>
+</main>
+<script>
+const list = document.querySelector('.im-list');
+const editor = document.querySelector('#chat-input');
+const sendButton = document.querySelector('#send');
+sendButton.disabled = true;
+editor.addEventListener('input', () => setTimeout(() => { sendButton.disabled = false; }, 800));
+window.counts = { greeting: 0, resume: 0, confirm: 0 };
+document.querySelector('.friend-content').onclick = () => { throw new Error('误开同公司其他会话'); };
+document.querySelector('#target').onclick = () => { document.querySelector('main').hidden = false; };
+document.querySelector('#send').onclick = () => {
+  window.counts.greeting++;
+  list.insertAdjacentHTML('beforeend', '<li class="message-item item-myself"><span class="message-status">送达</span><div class="text-content" id="outgoing"></div></li>');
+  document.querySelector('#outgoing').textContent = editor.innerText;
+  editor.textContent = '';
+};
+window.addReply = (text, system = false) => {
+  const row = document.createElement('li');
+  row.className = 'message-item item-friend' + (system ? ' system' : '');
+  const body = document.createElement('div');
+  body.className = 'text-content';
+  body.textContent = text;
+  row.append(body);
+  list.append(row);
+};
+document.querySelector('.toolbar-btn').onclick = () => {
+  window.counts.resume++;
+  const dialog = document.createElement('div');
+  dialog.className = 'dialog-wrap';
+  dialog.innerHTML = '<h2>选择简历</h2><label><input type="radio" name="resume" checked>默认简历</label><label><input type="radio" name="resume">CAD方向简历</label><button>确认发送</button>';
+  dialog.querySelector('button').onclick = () => {
+    window.counts.confirm++;
+    const chosen = dialog.querySelector('input:checked').parentElement.innerText;
+    if (chosen !== window.expectedResume) throw new Error('错误简历');
+    dialog.remove();
+    list.insertAdjacentHTML('beforeend', '<li class="message-item item-myself"><div class="resume-card">附件简历</div></li>');
+  };
+  document.body.append(dialog);
+};
+</script>

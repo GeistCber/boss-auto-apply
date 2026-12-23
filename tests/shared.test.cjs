@@ -90,7 +90,9 @@ test('配置归一化处理边界值并保留合法自定义项', () => {
   assert.equal(cfg.filters.resume.fallbackResumeName, '兜底');
   assert.equal(cfg.filters.resume.requireMatch, false);
   assert.equal(cfg.filters.activeWithinDays, 0);
-  assert.equal(cfg.limits.dailyMax, 0);
+  assert.equal(cfg.limits.dailyMax, 150);
+  assert.equal(S.normalizeConfig({ limits: { dailyMax: 400 } }).limits.dailyMax, 150);
+  assert.equal(S.normalizeConfig({ limits: { dailyMax: 90 } }).limits.dailyMax, 90);
   assert.equal(cfg.limits.dryRunMax, 200);
   assert.equal(cfg.limits.consecutiveFailures, 1);
   assert.equal(cfg.limits.maxScrollAttempts, 10);

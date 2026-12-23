@@ -1,5 +1,5 @@
 /* BOSS 自动投递助手 — MV3 Service Worker */
-importScripts('lib/shared.js');
+importScripts('lib/profiles.js', 'lib/shared.js', 'lib/follow.js', 'lib/watchdog.js');
 
 const S = self.BossShared;
 const K = S.STORAGE_KEYS;
@@ -104,8 +104,11 @@ async function startRunInternal(options) {
   const dryRun = Boolean(options.dryRun);
   const preferredTabId = Number.isInteger(options.preferredTabId) ? options.preferredTabId : null;
   const isAuto = source === 'schedule' || source === 'os-task';
+  const untilLimit = source === 'until_limit';
+  const quick = untilLimit || source === 'quick' || source === 'list';
   const stored = await storageGet([K.config, K.runState, K.history, K.scheduleState, K.meta]);
-  const cfg = S.normalizeConfig(stored[K.config]);
+  const cfg = S.normalizeConfig(options.pendingConfig || stored[K.config]);
+  if (untilLimit && !cfg.quickMode) return { ok: false, message: '请打开快速筛选后再启动。' };
   const now = Date.now();
   const today = S.todayKey(new Date(now));
 
@@ -118,21 +121,44 @@ async function startRunInternal(options) {
     await finalizeRunFromBackground('heartbeat_timeout', '上一次任务心跳超时，已自动安全停止。', now);
   }
 
-  const validation = S.validateConfigForRun(cfg);
+  const validation = S.validateConfigForRun(quick ? S.quickConfig(cfg) : cfg);
   if (!validation.ok) {
     if (isAuto) await setScheduleNext(cfg, now, { lastResult: 'config_invalid', lastError: validation.message });
     return { ok: false, code: 'CONFIG_INVALID', message: validation.message };
   }
 
   const history = S.normalizeHistory(stored[K.history]);
+  const pendingTimeout = !dryRun && S.reserveTimeout(oldRun,history,today);
+  if (pendingTimeout) await storageSet({[K.history]:history});
   const daily = history.daily[today] || S.freshDaily();
-  if (!dryRun && cfg.limits.dailyMax > 0 && daily.applied >= cfg.limits.dailyMax) {
+  if (!dryRun && S.todayKey(new Date(oldRun.finishedAt)) === today && S.interruptedByReminder(oldRun)) {
+    S.reconcileQuota(daily, S.parseQuotaNotice(oldRun.message));
+    history.daily[today] = daily;
+    await storageSet({[K.history]: history});
+  }
+  if (!dryRun && cfg.limits.dailyMax > 0 && S.quotaUsed(daily) >= cfg.limits.dailyMax) {
     const message = `今日已达到设定上限 ${cfg.limits.dailyMax} 次。`;
     if (isAuto) await setScheduleNext(cfg, now, { lastResult: 'daily_limit_local', lastError: message });
     return { ok: false, code: 'DAILY_LIMIT', message };
   }
 
-  let queue = S.buildQueue(cfg).queries;
+  let queue = S.buildQueue(quick ? S.quickConfig(cfg) : cfg).queries;
+  let pool = null;
+  let batchId;
+  let completedIds = [];
+  if (quick && !cfg.degrees.length) return { ok: false, message: '请至少选择一项学历。' };
+  if (source === 'list') {
+    pool = S.candidatePool(oldRun, options.previewId, options.links, queue);
+    if (!pool) return { ok: false, message: '候选列表、链接或搜索条件已变化，未启动投递。' };
+    if (oldRun.pool) {
+      batchId = oldRun.batchId || oldRun.runId;
+      completedIds = [...new Set(history.records.filter(r => (r.batchId || r.runId) === batchId &&
+        pool.some(row => row.jobId === r.jobId)).map(r => r.jobId))];
+      if (completedIds.length < oldRun.counts.applied) return { ok: false, message: '历史记录不完整，不自动重试。' };
+      if (completedIds.length >= Math.min(pool.length, cfg.quickTarget)) return { ok: false, message: '本列表已达目标。' };
+    }
+    queue = queue.filter(q => pool.some(row => row.searchUrl === q.url && !completedIds.includes(row.jobId)));
+  }
   let single = null;
   if (source === 'single') {
     if (dryRun) {
@@ -165,7 +191,15 @@ async function startRunInternal(options) {
     oldRun.reason !== 'search_exhausted') {
     startIndex = oldRun.queueIndex;
   }
-  if (!single) {
+  const continuing = untilLimit && oldRun.source === 'until_limit' &&
+    (['stopped','consecutive_failures'].includes(oldRun.reason) || S.interruptedByReminder(oldRun) ||
+      S.interruptedByMismatch(oldRun) || pendingTimeout) &&
+    oldRun.queue.map(item => item.url).join('|') === queueKey &&
+    S.todayKey(new Date(oldRun.startedAt)) === today &&
+    JSON.stringify(S.quickConfig(oldRun.configSnapshot)) === JSON.stringify(S.quickConfig(cfg));
+  if (pool || quick) startIndex = continuing ? oldRun.queueIndex : 0;
+  if (continuing) batchId = oldRun.batchId || oldRun.runId;
+  if (!single && !pool) {
     meta.resumeKey = queueKey;
     meta.resumeIndex = startIndex;
   }
@@ -181,13 +215,14 @@ async function startRunInternal(options) {
     try {
       tab = await chrome.tabs.get(meta.workerTabId);
       // 复核时用户可能已把工作页切到聊天，不能覆盖正在沟通的页面。
-      if (!S.isBossJobUrl(tab.url)) tab = null;
+      if (!S.isBossJobUrl(tab.url) || (!single && (tab.active || tab.discarded || tab.frozen || tab.pendingUrl ||
+          (Number.isInteger(options.windowId) && tab.windowId !== options.windowId)))) tab = null;
     } catch (_error) {
       tab = null;
     }
   }
   if (!tab) {
-    tab = await chrome.tabs.create({ url: 'about:blank', active: source === 'manual' || !!single });
+    tab = await chrome.tabs.create({ windowId: options.windowId, url: 'about:blank', active: !!single });
   }
   meta.workerTabId = tab.id;
   const runId = `r${now.toString(36)}${Math.random().toString(36).slice(2, 6)}`;
@@ -197,24 +232,43 @@ async function startRunInternal(options) {
     ...S.emptyRunState(),
     active: true,
     single,
+    quick,
+    pool,
+    batchId: batchId || runId,
+    completedIds,
+    goal: quick && !dryRun && !untilLimit ? Math.min(cfg.quickTarget, pool?.length || cfg.quickTarget) : 0,
+    autoFollow: !dryRun && (quick || (cfg.greeting.mode === 'auto' &&
+      (single ? options.autoFollow === true : cfg.autoFollow))),
     runId,
     source,
     dryRun,
     startedAt: now,
     heartbeatAt: now,
     tabId: tab.id,
+    windowId: tab.windowId,
     queue,
     queueIndex: startIndex,
-    counts: { scanned: 0, matched: 0, applied: 0, skipped: 0, failed: 0 },
-    configSnapshot: cfg,
+    counts: continuing ? oldRun.counts : { scanned: completedIds.length, matched: completedIds.length, applied: completedIds.length, skipped: 0, failed: 0 },
+    candidates: continuing ? oldRun.candidates : [],
+    configSnapshot: quick ? S.quickConfig(cfg) : cfg,
     current: `准备打开搜索：${firstTarget.label || firstTarget.keyword}`,
     message: '',
     reason: '',
     logs: [
-      S.makeLog('info', `${dryRun ? '开始试运行' : '开始投递'}（${single ? '仅指定职位' : source === 'manual' ? '手动' : source === 'schedule' ? '每日定时' : '系统任务'}）`),
+      ...(continuing ? [S.makeLog('info', '继续上次停止的任务，保留沟通记录，当前搜索从列表顶部重新核对。')] : []),
+      S.makeLog('info', `${dryRun ? '开始试运行' : '开始投递'}（${untilLimit ? '投到上限' : quick ? '后台快速匹配' : single ? '仅指定职位' : source === 'manual' ? '手动' : source === 'schedule' ? '每日定时' : '系统任务'}）`),
     ],
   };
   const writes = { [K.runState]: runState, [K.meta]: meta };
+  if (untilLimit && options.pendingConfig) {
+    writes[K.config] = cfg;
+    const before = S.normalizeConfig(stored[K.config]);
+    if (before.schedule.time !== cfg.schedule.time || before.enabled !== cfg.enabled) {
+      writes[K.scheduleState] = {
+        ...stored[K.scheduleState], dueAt: S.nextOccurrence(cfg.schedule.time, new Date(now)).getTime(),
+      };
+    }
+  }
   if (isAuto) {
     writes[K.scheduleState] = {
       dueAt: S.nextOccurrence(cfg.schedule.time, new Date(now)).getTime(),
@@ -229,7 +283,7 @@ async function startRunInternal(options) {
   try {
     await chrome.tabs.update(tab.id, {
       url: firstUrl,
-      active: source === 'manual' || !!single,
+      active: !!single,
       autoDiscardable: false,
     });
   } catch (error) {
@@ -297,6 +351,43 @@ async function notify(title, message, id) {
 async function handleMessage(message, sender) {
   await ready;
   const type = message && message.type;
+  if (type === 'AUDIT_INACTIVE') {
+    const id = sender.tab?.id;
+    if (!Number.isInteger(id) || (await chrome.storage.session.get('followTabId')).followTabId !== id) return false;
+    const t = await chrome.tabs.get(id);
+    return !t.active && !t.pendingUrl && !t.frozen && t.url === 'https://www.zhipin.com/web/geek/chat';
+  }
+  if (type === 'REVIEW_UNCONFIRMED') {
+    if (!sender.url?.startsWith(chrome.runtime.getURL('popup/popup.html'))) return {ok:false};
+    return enqueue(() => BossFollow.review(message, sender.tab?.windowId));
+  }
+  // 后台页面的短定时器可能被浏览器合并至一分钟，改由扩展调度等待。
+  if (type === 'WAIT_FOR_UI' && sender.tab && sender.id === chrome.runtime.id) {
+    await new Promise(resolve => setTimeout(resolve, Math.max(50, Math.min(1000, Number(message.ms) || 250))));
+    return { ok: true };
+  }
+  if (type === 'APPLY_LIST') {
+    if (!sender.url?.startsWith(chrome.runtime.getURL('popup/popup.html'))) return { ok: false };
+    return enqueue(() => startRunInternal({ source: 'list', dryRun: false,
+      previewId: message.previewId, links: message.links }));
+  }
+  if (type === 'START_UNTIL_LIMIT') {
+    if (!sender.url?.startsWith(chrome.runtime.getURL('popup/popup.html'))) return { ok: false };
+    return enqueue(() => startRunInternal({
+      source: 'until_limit', dryRun: false, pendingConfig: message.pendingConfig,
+      windowId: sender.tab?.windowId,
+    }));
+  }
+  if (type === 'START_QUICK') {
+    if (!sender.url?.startsWith(chrome.runtime.getURL('popup/popup.html'))) return { ok: false };
+    return enqueue(() => startRunInternal({ source: 'quick', dryRun: message.dryRun !== false }));
+  }
+  if (type === 'FOLLOW_SLOT') {
+    return enqueue(() => BossFollow.slot(sender, message.runId));
+  }
+  if (type === 'RECOVER_DETAIL' && sender.id === chrome.runtime.id && sender.tab && message.runId) {
+    return enqueue(async () => ({ok:await globalThis.recoverDetailPage(sender,message.runId)}));
+  }
   if (type === 'CLAIM_QUERY') {
     return enqueue(async () => {
       const run = S.normalizeRunState((await storageGet(K.runState))[K.runState]);
@@ -314,7 +405,14 @@ async function handleMessage(message, sender) {
   if (type === 'PREVIEW_ONE' || type === 'APPLY_ONE') {
     if (!sender.url?.startsWith(chrome.runtime.getURL('popup/popup.html'))) return { ok: false };
     return enqueue(() => startRunInternal({ source: 'single', dryRun: type === 'PREVIEW_ONE',
-      jobId: message.jobId, url: message.url, previewId: message.previewId }));
+      jobId: message.jobId, url: message.url, previewId: message.previewId, autoFollow: message.autoFollow }));
+  }
+  if (type === 'FOLLOW_CONTROL') {
+    if (!sender.url?.startsWith(chrome.runtime.getURL('popup/popup.html'))) return { ok: false };
+    return BossFollow.control(message);
+  }
+  if (type === 'FOLLOW_WAKE') {
+    return BossFollow.wakeFromChat(sender.tab?.id);
   }
   if (type === 'START_RUN') {
     return enqueue(() => startRunInternal({ source: 'manual', dryRun: Boolean(message.dryRun) }));
@@ -366,7 +464,7 @@ async function handleMessage(message, sender) {
       }
       const history = S.normalizeHistory(stored[K.history]);
       const daily = history.daily[today] || S.freshDaily();
-      if (cfg.limits.dailyMax > 0 && daily.applied >= cfg.limits.dailyMax) {
+      if (cfg.limits.dailyMax > 0 && S.quotaUsed(daily) >= cfg.limits.dailyMax) {
         return { ok: false, code: 'DAILY_LIMIT', message: '今日已达到设定上限。' };
       }
       return startRunInternal({ source: 'os-task', dryRun: false, preferredTabId: tabId });
@@ -416,7 +514,7 @@ async function handleMessage(message, sender) {
       if (data[K.runState]?.active) return { ok: false };
       const history = S.normalizeHistory(data[K.history]);
       const record = history.records.find(item => item.at === message.at && item.key === message.key);
-      if (record?.greetingStatus !== '待补发') return { ok: false };
+      if (record?.greetingStatus !== '待补发' || S.followActive(record)) return { ok: false };
       record.greetingStatus = '手动标记已处理';
       await storageSet({ [K.history]: history });
       return { ok: true };
@@ -432,7 +530,7 @@ async function handleMessage(message, sender) {
     return tick();
   }
   if (type === 'PING') {
-    return { ok: true };
+    return { ok: true, backgroundWait: true };
   }
   return { ok: false, code: 'UNKNOWN_MESSAGE' };
 }
@@ -446,7 +544,8 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
 
 chrome.alarms.onAlarm.addListener((alarm) => {
   if (alarm && (alarm.name === ALARM_TICK || String(alarm.name).startsWith('boss-test-tick'))) {
-    ready.then(() => tick()).catch(() => {});
+    ready.then(() => globalThis.checkJobWorker()).catch(() => {}).then(tick).catch(() => {});
+    BossFollow.wake();
   }
 });
 
@@ -473,7 +572,7 @@ chrome.tabs.onUpdated.addListener((tabId, changeInfo, tab) => {
     if (!run.active || run.tabId !== tabId) return;
     const url = changeInfo.url || (tab && tab.url) || '';
     if (!url || !/^https?:/i.test(url)) return;
-    if (/\/web\/passport\/|\/verify\.html|[?&]code=35\b|\/web\/user\/login/i.test(url)) {
+    if (S.requiresVerification(url)) {
       await finalizeRunFromBackground('challenge', 'BOSS 要求登录或完成安全验证，请手动处理后重新运行。');
       return;
     }
@@ -490,7 +589,7 @@ chrome.storage.onChanged.addListener((changes, areaName) => {
   if (areaName !== 'local' || !changes[K.runState]) return;
   const oldRun = changes[K.runState].oldValue;
   const newRun = changes[K.runState].newValue;
-  if (newRun && !newRun.single && newRun.active && Array.isArray(newRun.queue) && newRun.queue.length) {
+  if (newRun && !newRun.single && !newRun.pool && newRun.active && Array.isArray(newRun.queue) && newRun.queue.length) {
     const nextIndex = Number.isInteger(newRun.queueIndex) ? newRun.queueIndex : 0;
     const prevIndex = oldRun && Number.isInteger(oldRun.queueIndex) ? oldRun.queueIndex : -1;
     if (!oldRun || oldRun.runId !== newRun.runId || prevIndex !== nextIndex) {
@@ -515,6 +614,7 @@ chrome.storage.onChanged.addListener((changes, areaName) => {
     }).catch(() => {});
   }
   if (!oldRun || !oldRun.active || !newRun || newRun.active) return;
+  if (newRun.autoFollow && !newRun.dryRun && newRun.counts?.applied) BossFollow.wake();
   const run = S.normalizeRunState(newRun);
   if (Number.isInteger(run.tabId)) {
     chrome.tabs.update(run.tabId, { autoDiscardable: true }).catch(() => {});
@@ -526,8 +626,56 @@ chrome.storage.onChanged.addListener((changes, areaName) => {
 
 const ready = initialize();
 
+// 只接续由面板明确请求、同日同条件且刚刚停稳的任务，常规开机或更新不会投递。
+async function restorePanelAfterUpdate() {
+  const data = await storageGet(['reloadTicket', K.runState, K.config]);
+  const ticket = data.reloadTicket;
+  if (!ticket) return;
+  await chrome.storage.local.remove('reloadTicket');
+  const run = data[K.runState];
+  if (ticket.mode === 'panel') {
+    if (run?.active || Date.now() < ticket.createdAt || Date.now() - ticket.createdAt > 60000) return;
+    const win = await chrome.windows.get(ticket.windowId);
+    const page = await chrome.tabs.create({windowId:win.id, active:false, url:chrome.runtime.getURL('popup/popup.html?full=1')});
+    if (win.state === 'minimized' && !win.focused && (await chrome.windows.get(win.id)).state === 'minimized') {
+      await chrome.tabs.update(page.id, {active:true});
+    }
+    if (Number.isInteger(ticket.chatId)) {
+      const chat = await chrome.tabs.get(ticket.chatId).catch(()=>null);
+      if (chat?.windowId === win.id && !chat.active && chat.url === 'https://www.zhipin.com/web/geek/chat') {
+        await chrome.storage.session.set({followTabId:chat.id});
+        await chrome.tabs.reload(chat.id);
+      }
+    }
+    return;
+  }
+  if (!S.canResumeAfterReload(ticket, run, data[K.config], Date.now())) return;
+  const win = await chrome.windows.get(ticket.windowId);
+  const work = await chrome.tabs.get(run.tabId);
+  if (work.windowId !== win.id || !S.urlMatchesJobQuery(work.url, run.queue[run.queueIndex].url) ||
+      S.requiresVerification(work.url) || new URL(work.url).searchParams.get('bossRun') !== run.runId) return;
+  const panel = await chrome.tabs.create({windowId:win.id,active:false,url:chrome.runtime.getURL('popup/popup.html?full=1')});
+  if (win.state === 'minimized' && !win.focused && (await chrome.windows.get(win.id)).state === 'minimized') {
+    await chrome.tabs.update(panel.id,{active:true});
+  }
+  // 重新使用本次扩展创建的会话标签，避免多个消息页竞争新通知。
+  if (ticket.chatId) {
+    const chat = await chrome.tabs.get(ticket.chatId).catch(() => null);
+    if (chat && !chat.active && chat.windowId === win.id && chat.url === 'https://www.zhipin.com/web/geek/chat') {
+      await chrome.storage.session.set({followTabId:chat.id});
+      await chrome.tabs.reload(chat.id);
+    }
+  }
+  const latest = await storageGet([K.runState, K.config]);
+  if (S.canResumeAfterReload(ticket, latest[K.runState], latest[K.config], Date.now())) {
+    await startRunInternal({source:'until_limit', dryRun:false});
+  }
+}
+ready.then(() => enqueue(restorePanelAfterUpdate)).catch(() => {});
+
 chrome.runtime.onStartup.addListener(() => {
   ready.then(() => tick()).catch(() => {});
+  BossFollow.wake();
 });
 
 chrome.runtime.onInstalled.addListener(() => {

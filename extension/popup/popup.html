@@ -5,15 +5,16 @@
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>BOSS 自动投递助手</title>
   <link rel="stylesheet" href="popup.css">
+  <link rel="stylesheet" href="workspace.css">
 </head>
 <body>
   <div id="app">
     <header class="topbar">
       <div class="brand">
-        <img src="../icons/icon48.png" alt="" class="brand-logo">
+        <svg class="brand-logo" viewBox="0 0 40 40" aria-hidden="true"><rect width="40" height="40" rx="13" fill="#086758"/><path d="M7 18 32 8l-9 25-5-10z" fill="#bcf4d5"/><path d="M18 23 32 8 13 20z" fill="#fff"/><path d="M18 23 32 8" stroke="#086758" stroke-width="1.5"/></svg>
         <div class="brand-copy">
-          <h1>BOSS 自动投递</h1>
-          <p>只投符合条件的职位</p>
+          <h1>投递工作台</h1>
+          <p>BOSS 直聘 · 本地助手</p>
         </div>
       </div>
       <div class="top-actions">
@@ -26,7 +27,7 @@
       <section class="hero">
         <div class="hero-top">
           <div>
-            <div class="eyebrow">今日已建立沟通</div>
+            <div class="eyebrow">今日已用沟通名额</div>
             <div class="today-line"><strong id="todayApplied">0</strong><span>/ <span id="todayTarget">150</span> 次</span></div>
           </div>
           <div class="next-run">
@@ -45,22 +46,97 @@
           <div id="runCounts" class="run-counts"></div>
         </div>
         <div class="hero-actions">
-          <button id="startBtn" type="button" class="btn btn-primary">开始投递</button>
-          <button id="dryBtn" type="button" class="btn btn-soft">仅试运行</button>
+          <button id="untilLimitBtn" type="button" class="btn btn-primary" disabled>一键投到上限</button>
+          <button id="startBtn" type="button" class="btn btn-soft" disabled>按数量投递</button>
+          <button id="dryBtn" type="button" class="btn btn-soft" disabled>仅筛选</button>
           <button id="stopBtn" type="button" class="btn btn-danger" hidden>停止任务</button>
         </div>
+        <div id="launchSummary"></div>
+        <p id="quickSteps">自动沟通 · 补发岗位话术 · 收到对方文字回复后发送简历</p>
         <p id="feedback" class="feedback" role="status" aria-live="polite"></p>
       </section>
 
       <nav class="tabs" role="tablist" aria-label="设置分类">
-        <button class="tab is-active" type="button" role="tab" data-tab="filters" aria-selected="true">筛选条件</button>
-        <button class="tab" type="button" role="tab" data-tab="settings" aria-selected="false">运行设置</button>
-        <button class="tab" type="button" role="tab" data-tab="logs" aria-selected="false">运行日志 <span id="logCount" class="count">0</span></button>
+        <button class="tab is-active" type="button" role="tab" data-tab="filters" aria-selected="true"><svg viewBox="0 0 24 24"><path d="M3 5h18l-7 8v6l-4 2v-8Z"/></svg>筛选条件</button>
+        <button class="tab" type="button" role="tab" data-tab="roles" aria-selected="false"><svg viewBox="0 0 24 24"><path d="M4 4h16v13H9l-5 4zM8 9h8M8 13h5"/></svg>岗位与话术</button>
+        <button class="tab" type="button" role="tab" data-tab="logs" aria-selected="false"><svg viewBox="0 0 24 24"><path d="M5 3h14v18H5zM9 8h6M9 12h6M9 16h4"/></svg>运行日志 <span id="logCount" class="count">0</span></button>
+        <button class="tab" type="button" role="tab" data-tab="settings" aria-selected="false"><svg viewBox="0 0 24 24"><path d="M4 7h6m4 0h6M4 17h10m4 0h2"/><circle cx="12" cy="7" r="2.5"/><circle cx="16" cy="17" r="2.5"/></svg>运行设置</button>
       </nav>
 
       <div class="panel-wrap">
+        <section id="tab-roles" class="tab-panel" role="tabpanel">
+          <div class="role-layout">
+            <aside class="card role-library">
+              <div class="card-head"><h2>岗位方案</h2><button type="button" class="btn btn-tiny" id="newRole">＋ 新建</button></div>
+              <div id="roleList"></div>
+              <p class="hint">修改仅影响之后启动的任务。已沟通的岗位沿用当时的文案。</p>
+            </aside>
+            <section class="card role-editor">
+              <div class="card-head"><h2 id="editorTitle">编辑方案</h2>
+                <label class="check-row"><input id="roleEnabled" type="checkbox">启用</label>
+              </div>
+              <div class="grid-2">
+                <div class="field"><label for="roleName">方案名称</label><input id="roleName" maxlength="45" type="text" placeholder="如：Java 后端"></div>
+                <div class="field"><label for="roleResume">指定简历（可选）</label><input id="roleResume" type="text" placeholder="留空沿用简历规则" maxlength="120"></div>
+              </div>
+              <div class="field"><label for="roleQueries">搜索词</label><input id="roleQueries" type="text" placeholder="如：Java 实习，后端开发"></div>
+              <div class="field"><label for="roleKeywords">匹配关键词 · 命中任一项</label><textarea id="roleKeywords" rows="2" placeholder="如：Java，Spring Boot，MyBatis"></textarea>
+              <p class="hint">用逗号或换行分隔，词组可以保留空格。职位名优先，其次是技能标签。</p></div>
+              <div class="grid-2">
+                <div class="field"><label for="roleMust">必须全部满足</label><input id="roleMust" type="text" placeholder="可选，如：Spring"></div>
+                <div class="field"><label for="roleAvoid">命中即排除</label><input id="roleAvoid" type="text" placeholder="可选，如：培训，销售"></div>
+              </div>
+              <div class="field"><label for="roleBody">交流词正文 <span id="roleLength"></span></label><textarea id="roleBody" rows="5" maxlength="1500" placeholder="填写你希望发送给招聘方的完整介绍"></textarea></div>
+              <div class="field"><label for="roleShort">字数受限时的短版（可选）</label><textarea id="roleShort" rows="2" maxlength="500"></textarea></div>
+              <div class="field"><label for="roleClosing">附加结尾（可选）</label><textarea id="roleClosing" rows="2" maxlength="500"></textarea></div>
+              <div class="editor-actions">
+                <button id="deleteRole" type="button" class="btn btn-line danger-line">删除</button>
+                <button id="resetRole" type="button" class="btn btn-line">恢复预设</button>
+                <button id="cancelRole" type="button" class="btn btn-line">撤销修改</button>
+                <button id="saveRole" type="button" class="btn solid">保存方案</button>
+              </div>
+              <p id="roleStatus" role="status"></p>
+            </section>
+            <section class="card role-preview">
+              <div class="card-head"><h2>模拟匹配</h2><span class="card-note">仅本地预览 · 不发送</span></div>
+              <div class="field"><label for="sampleTitle">职位名</label><input type="text" id="sampleTitle" placeholder="输入一个职位名"></div>
+              <div class="field"><label for="sampleTags">技能标签</label><input type="text" id="sampleTags" placeholder="用逗号分隔"></div>
+              <div id="matchExplanation" aria-live="polite"></div>
+              <div class="message-paper"><div class="message-top"><b>交流词预览</b><span id="previewLength"></span></div><div id="messageText"></div></div>
+              <div id="rankedRoles"></div>
+            </section>
+          </div>
+        </section>
         <section id="tab-filters" class="tab-panel is-active" role="tabpanel">
+          <div class="card scope-card">
+            <div class="field"><label for="roleScope">投递方案</label><select id="roleScope"></select></div>
+            <button id="editRoles" type="button" class="btn btn-line">管理岗位与话术 →</button>
+            <p id="scopeNote" class="hint"></p>
+          </div>
           <div class="card">
+            <div class="card-head">
+              <h2>快速筛选</h2>
+              <label class="switch"><input type="checkbox" id="quickMode" aria-label="快速筛选"><span class="switch-track" aria-hidden="true"></span></label>
+            </div>
+            <div id="quickRules">
+              <div class="goal-controls">
+                <label>定量投递（个）<input id="quickTarget" type="number" min="1" max="500" step="1"></label>
+                <div><strong>可接受学历</strong>
+                  <div class="degree-options">
+                    <label><input type="checkbox" name="degree" value="本科">本科</label>
+                    <label><input type="checkbox" name="degree" value="大专">大专</label>
+                    <label><input type="checkbox" name="degree" value="学历不限">学历不限</label>
+                  </div>
+                </div>
+              </div>
+              <p class="hint">「一键投到上限」不限本轮数量，达到平台或本地每日上限、搜完全部岗位时停止。定量和指定列表仍按填写的数量投递。</p>
+              <div class="quick-fields"><span>职位名</span><span>公司</span><span>区域</span><span>经验</span><span>学历</span><span>技能标签</span></div>
+              <p>保留实习、校招、应届、经验不限、1 年以内和 1–3 年。正式岗可投，没写年限也保留。明确要求 3 年起的跳过。</p>
+              <p class="hint">不按活跃度和职位描述筛选。点击「仅筛选」查看候选列表，不发消息。</p>
+            </div>
+            <p id="detailHint" class="hint" hidden>详细模式会打开职位详情，按下方全部条件及运行设置筛选。</p>
+          </div>
+          <div class="card search-card">
             <div class="card-head">
               <h2>搜索城市与关键词</h2>
               <span class="card-note">决定 BOSS 上搜什么、搜哪里</span>
@@ -85,7 +161,7 @@
           <div class="card">
             <div class="card-head">
               <h2>地址筛选</h2>
-              <span class="card-note">匹配职位卡片区域 + 详情工作地址</span>
+              <span class="card-note">快速模式只看职位卡片区域</span>
             </div>
             <div class="grid-2">
               <div class="field">
@@ -97,11 +173,11 @@
                 <input id="excludeDistricts" type="text" placeholder="如：萧山区, 余杭区">
               </div>
               <div class="field">
-                <label for="addressInclude">包含地址 / 地标</label>
+              <label for="addressInclude">包含地址 / 地标（详细模式）</label>
                 <input id="addressInclude" type="text" placeholder="如：文三路, 未来科技城">
               </div>
               <div class="field">
-                <label for="addressExclude">排除地址 / 地标</label>
+              <label for="addressExclude">排除地址 / 地标（详细模式）</label>
                 <input id="addressExclude" type="text" placeholder="如：临平, 下沙">
               </div>
             </div>
@@ -132,7 +208,7 @@
 
           <div class="card">
             <div class="card-head">
-              <h2>岗位内容筛选</h2>
+              <h2>岗位内容筛选（详细模式）</h2>
               <label class="mini-select">命中方式
                 <select id="contentMode">
                   <option value="any">任一命中</option>
@@ -156,7 +232,7 @@
               <h2>简历标签与投递简历</h2>
               <button id="addResumeRule" type="button" class="btn btn-tiny">＋ 添加方案</button>
             </div>
-            <p class="intro">每组方案是一句规则：岗位标题、标签或描述命中任一“简历标签”时，投递时优先选择右侧对应的 BOSS 简历名称。</p>
+            <p class="intro">根据职位名和技能标签选择对应的 BOSS 简历，详细模式还会匹配职位描述。</p>
             <div id="resumeRules" class="resume-rules"></div>
             <div class="field">
               <label for="fallbackResumeName">兜底简历名称</label>
@@ -179,6 +255,15 @@
         </section>
 
         <section id="tab-settings" class="tab-panel" role="tabpanel">
+          <div class="card" id="idleUpdate" hidden>
+            <div class="card-head"><h2>扩展更新</h2><button class="btn btn-line" type="button" id="reloadOnly">重新加载扩展</button></div>
+            <p class="hint">空闲时加载本地新版，保留历史和原设置，不启动投递。</p>
+          </div>
+          <div id="maintenance" class="card" hidden>
+            <h2>更新期间保留进度</h2>
+            <p class="hint">仅在本地扩展文件已更新时使用。等待当前投递停止后加载更新，按原条件继续本轮。不会启动新一批。</p>
+            <button id="reloadContinue" class="btn btn-line" type="button">加载更新并续投</button>
+          </div>
           <div class="card">
             <div class="card-head"><h2>岗位交流词</h2><span class="card-note">AI · Qt / OCCT · AutoCAD</span></div>
             <div class="field">
@@ -190,7 +275,9 @@
               </select>
             </div>
             <label class="check-row"><input id="includeClosing" type="checkbox"><span>字数允许时，附上实习经历和演示视频说明</span></label>
-            <p class="hint">按职位名、技能和描述匹配。试运行可在日志展开全文。若平台直接建立沟通，匹配的话术会列为待补发。不会上传视频。</p>
+            <p class="hint">按职位名、技能和描述匹配。试运行可在日志展开全文。不会上传视频。</p>
+            <label class="check-row"><input id="autoFollow" type="checkbox"><span>详细模式和定时任务也自动补发交流词、回复后发简历</span></label>
+            <p class="hint">快速投递已包含自动跟进。上述首次沟通方式适用于详细模式和单岗。请保持 Edge 运行和 BOSS 登录，可在日志逐条停止跟进。</p>
           </div>
           <input id="pageSeconds" type="hidden" value="3">
           <input id="detailSeconds" type="hidden" value="6">
@@ -218,8 +305,8 @@
             <div class="grid-2">
               <div class="field">
                 <label for="dailyMax">每日投递上限</label>
-                <input id="dailyMax" type="number" min="0" max="500" step="1">
-                <p class="hint">0 = 不设本地次数上限，仅受 BOSS 官方上限限制。</p>
+                <input id="dailyMax" type="number" min="1" max="150" step="1">
+                <p class="hint">每天最多 150 个，包含当天前面各轮已沟通的岗位。可调低，平台提前限额时立即停。</p>
               </div>
               <div class="field">
                 <label for="dryRunMax">试运行最多扫描</label>
@@ -247,7 +334,7 @@
 
           <div class="card">
             <div class="card-head">
-              <h2>其他过滤</h2>
+              <h2>其他过滤（详细模式）</h2>
             </div>
             <label class="check-row">
               <input id="skipHeadhunter" type="checkbox">
@@ -278,6 +365,34 @@
         </section>
 
         <section id="tab-logs" class="tab-panel" role="tabpanel">
+          <section class="card" id="candidatePanel" hidden>
+            <div class="card-head">
+              <h2 id="candidateTitle">候选职位</h2>
+              <button type="button" class="btn btn-line btn-tiny" id="exportCandidates">导出列表 CSV</button>
+            </div>
+            <div class="candidate-scroll"><table id="candidateTable">
+              <thead><tr><th>职位名</th><th>公司</th><th>区域</th><th>经验</th><th>学历</th><th>技能标签</th></tr></thead>
+              <tbody id="candidateRows"></tbody>
+            </table></div>
+            <p class="hint" id="candidateHint"></p>
+            <div id="listActions" hidden>
+              <label id="legacyLabel" hidden>旧列表请按上表顺序逐行粘贴职位链接
+                <textarea id="legacyLinks" rows="3" aria-label="候选职位链接"></textarea>
+              </label>
+              <button type="button" id="applyList" class="btn btn-line">只投本列表</button>
+              <p class="hint">按职位 ID 和公司核对，只联系表内岗位。重试会跳过已处理记录，列表不足不会扩展范围。</p>
+            </div>
+          </section>
+          <section class="card" hidden id="batchReceipt">
+            <div class="card-head"><h2>本轮结果</h2><span class="card-note">待核实优先</span></div>
+            <div class="batch-summary" id="batchSummary" aria-live="polite"></div>
+            <div class="receipt-actions">
+              <button type="button" class="btn btn-line" id="auditOnly">只核对未确认话术</button>
+              <button type="button" class="btn solid" id="auditMissing">核对并补发缺失话术</button>
+            </div>
+            <p class="hint" id="auditNote">只补发仅有默认招呼的会话。上次超时的需跨页面复核一致，补发一次后锁定。</p>
+            <div id="batchRows"></div>
+          </section>
           <details class="card" id="singleBox">
             <summary>单岗核对与投递</summary>
             <p class="hint">沿用已保存的筛选条件。只在所选搜索的首批列表中找指定职位，找不到就停止。</p>
@@ -287,6 +402,7 @@
           </details>
           <div id="singleResult" class="card" hidden></div>
           <div class="log-summary" id="lastRunSummary">暂无运行记录</div>
+          <div id="followList" class="card" hidden></div>
           <div class="card" id="receiptCard" hidden>
             <div class="card-head"><h2>最近一次沟通</h2></div>
             <div id="receiptJob"></div>
@@ -309,7 +425,10 @@
       <span class="footer-brand">本地匹配 · 不读取密码</span>
     </footer>
   </div>
+  <script src="../lib/profiles.js"></script>
   <script src="../lib/shared.js"></script>
+  <script src="../lib/watchdog.js"></script>
+  <script src="roles.js"></script>
   <script src="popup.js"></script>
 </body>
 </html>

@@ -21,6 +21,8 @@
   let armedTimer = null;
   let logRenderKey = '';
   let feedbackTimer = null;
+  let startingLimit = false;
+  const roles = window.BossRoleEditor({ state, saveConfig, switchTab, dirty: () => saveTimer !== null });
 
   if (isFull) {
     document.body.classList.add('is-full');
@@ -36,9 +38,24 @@
     renderSuggestionChips();
     bindEvents();
     await loadState();
+    roles.init();
     hydrateForm();
+    $('includeClosing').dispatchEvent(new Event('change'));
     hydrating = false;
     updateDynamic();
+    if (isFull) {
+      globalThis.checkJobWorker().catch(() => {});
+      const worker = await send({ type: 'PING' });
+      setInterval(() => {
+        if (state.run.active && state.run.source === 'until_limit') {
+          globalThis.checkJobWorker().catch(() => {});
+        }
+      }, 15000);
+      if (!worker?.backgroundWait) {
+        setFeedback('请重新加载扩展以启用后台调度更新。', 'error');
+        document.title += ' · 待加载';
+      }
+    }
   }
 
   async function loadState() {
@@ -188,6 +205,10 @@
     hydrating = true;
     const cfg = state.config;
     populateCities();
+    $('quickMode').checked = cfg.quickMode;
+    $('quickTarget').value = String(cfg.quickTarget);
+    document.querySelectorAll('[name="degree"]').forEach(el => { el.checked = cfg.degrees.includes(el.value); });
+    updateMode();
     const knownCity = Object.prototype.hasOwnProperty.call(S.CITY_MAP, cfg.search.city);
     if (knownCity) {
       $('citySelect').value = cfg.search.city;
@@ -223,6 +244,8 @@
     $('useNewestResume').checked = Boolean(cfg.filters.resume.useNewest);
     $('greetingMode').value = cfg.greeting.mode;
     $('includeClosing').checked = cfg.greeting.includeClosing;
+    $('autoFollow').checked = cfg.autoFollow;
+    $('autoFollow').disabled = cfg.greeting.mode !== 'auto';
 
     $('enabled').checked = Boolean(cfg.enabled);
     $('scheduleTime').value = cfg.schedule.time;
@@ -259,8 +282,13 @@
     const extraNames = S.parseKeywords($('extraCities').value);
     const extraLocations = extraNames.map((name) => ({ city: name, cityCode: S.CITY_MAP[name] || '' }));
     return S.normalizeConfig({
+      roleBook: roles.book(),
       enabled: $('enabled').checked,
+      quickMode: $('quickMode').checked,
+      quickTarget: $('quickTarget').value,
+      degrees: [...document.querySelectorAll('[name="degree"]:checked')].map(el => el.value),
       greeting: { mode: $('greetingMode').value, includeClosing: $('includeClosing').checked },
+      autoFollow: $('autoFollow').checked && $('greetingMode').value === 'auto',
       schedule: { time: $('scheduleTime').value },
       search: {
         city,
@@ -315,9 +343,28 @@
     }
   }
 
+  function updateMode() {
+    const quick = $('quickMode').checked;
+    $('untilLimitBtn').hidden = !quick || state.run.active;
+    $('startBtn').className = quick ? 'btn btn-soft' : 'btn btn-primary';
+    $('startBtn').textContent = quick ? '投 ' + $('quickTarget').value + ' 个' : '开始详细投递';
+    $('dryBtn').textContent = quick ? '仅筛选' : '仅试运行';
+    $('quickSteps').hidden = $('quickRules').hidden = !quick;
+    $('detailHint').hidden = quick;
+    for (const id of ['addressInclude', 'addressExclude', 'contentInclude', 'contentExclude', 'contentMode']) {
+      $(id).closest('.field, .mini-select').hidden = quick;
+    }
+    $('contentInclude').closest('.card').hidden = quick;
+  }
+
   function onFormChanged(event) {
     if (hydrating) return;
-    if (event.target.closest('#singleBox')) return;
+    if (event.target.closest('#singleBox, #singleResult, #listActions, #tab-roles')) return;
+    if (event.target === $('quickMode')) updateMode();
+    if (event.target === $('greetingMode')) {
+      $('autoFollow').disabled = $('greetingMode').value !== 'auto';
+      if ($('autoFollow').disabled) $('autoFollow').checked = false;
+    }
     if (event.target === $('citySelect')) handleCityChange();
     if (event.target && event.target.closest && event.target.closest('#resumeRules')) updateChipStates();
     updateChipStates();
@@ -381,6 +428,7 @@
   }
 
   function switchTab(name) {
+    if (!roles.canLeave(name)) return;
     for (const button of document.querySelectorAll('.tab')) {
       const active = button.dataset.tab === name;
       button.classList.toggle('is-active', active);
@@ -396,6 +444,15 @@
   }
 
   function bindEvents() {
+    $('reloadOnly').addEventListener('click', () => reloadIdle().catch(e=>setFeedback(e.message,'error')));
+    $('auditOnly').addEventListener('click', () => reviewMissing(false));
+    $('auditMissing').addEventListener('click', () => armThenRun('auditMissing', () => reviewMissing(true)));
+    $('reloadContinue').addEventListener('click', () => reloadContinue().catch(error => setFeedback(error.message, 'error')));
+    $('applyList').addEventListener('click', () => startRun(false, true));
+    $('exportCandidates').addEventListener('click', () => {
+      const rows = (state.run.pool || state.run.candidates || []).map(candidateFields);
+      if (rows.length) downloadCsv('BOSS候选职位', ['职位名','公司','区域','经验','学历','技能标签'], rows);
+    });
     $('checkReceipt').addEventListener('click', () => checkReceipt(state.history.records.at(-1)));
     $('singleBox').addEventListener('toggle', () => {
       if (!$('singleBox').open) return;
@@ -413,6 +470,7 @@
     $('openFull').addEventListener('click', () => {
       chrome.tabs.create({ url: chrome.runtime.getURL('popup/popup.html?full=1') });
     });
+    $('untilLimitBtn').addEventListener('click', startUntilLimit);
     $('startBtn').addEventListener('click', () => { startRun(false); });
     $('dryBtn').addEventListener('click', () => { startRun(true); });
     $('stopBtn').addEventListener('click', () => { stopRun(); });
@@ -432,6 +490,14 @@
     chrome.storage.onChanged.addListener((changes, areaName) => {
       if (areaName !== 'local') return;
       let changed = false;
+      if (changes[K.config]?.newValue && !hydrating) {
+        const incoming = S.normalizeConfig(changes[K.config].newValue);
+        if (JSON.stringify(incoming.roleBook) !== JSON.stringify(state.config.roleBook)) {
+          state.config.roleBook = incoming.roleBook;
+          roles.sync(incoming.roleBook);
+          changed = true;
+        }
+      }
       if (changes[K.runState]) {
         state.run = S.normalizeRunState(changes[K.runState].newValue);
         changed = true;
@@ -456,7 +522,50 @@
     }
   }
 
-  async function startRun(dryRun) {
+  async function startUntilLimit() {
+    if (!roles.canLeave()) return;
+    if (hydrating || startingLimit || state.run.active || !$('quickMode').checked) return;
+    const cfg = collectConfig();
+    const validation = S.validateConfigForRun(S.quickConfig(cfg));
+    if (!validation.ok || !cfg.degrees.length) {
+      switchTab('filters');
+      return setFeedback(validation.message || '请至少选择一种学历。', 'error');
+    }
+    // 第一次异步操作就把启动请求交给后台，以便点击后立即关闭面板。
+    const pendingConfig = saveTimer !== null ? cfg : null;
+    clearTimeout(saveTimer);
+    saveTimer = null;
+    startingLimit = true;
+    updateHero();
+    try {
+      const result = await send({ type: 'START_UNTIL_LIMIT', pendingConfig });
+      if (!result?.ok) {
+        if (pendingConfig) scheduleSave(0);
+        return setFeedback(result?.message || '启动失败，请检查扩展。', 'error');
+      }
+      if (pendingConfig) {
+        state.config = cfg;
+        setSaveStatus('已自动保存', true);
+      }
+      switchTab('logs');
+      setFeedback('已启动连续投递，可关闭面板。', 'success');
+      await refreshState();
+    } finally {
+      startingLimit = false;
+      updateHero();
+    }
+  }
+
+  async function startRun(dryRun, onlyList = false) {
+    if (!roles.canLeave()) return;
+    const previewId = state.run.runId;
+    if (onlyList || $('quickMode').checked) {
+      const goal = Number($('quickTarget').value);
+      if (!Number.isInteger(goal) || goal < 1 || goal > 500 || !document.querySelector('[name="degree"]:checked')) {
+        switchTab('filters');
+        return setFeedback('请填写 1–500 的整数目标并至少选择一种学历。', 'error');
+      }
+    }
     clearTimeout(saveTimer);
     saveTimer = null;
     let cfg;
@@ -466,19 +575,22 @@
       setFeedback(`保存设置失败：${error && error.message ? error.message : error}`, 'error');
       return;
     }
-    const validation = S.validateConfigForRun(cfg);
+    const validation = S.validateConfigForRun(cfg.quickMode ? S.quickConfig(cfg) : cfg);
     if (!validation.ok) {
       setFeedback(validation.message, 'error');
       switchTab('filters');
       return;
     }
     setFeedback(dryRun ? '正在启动试运行…' : '正在打开 BOSS 并启动投递…', 'success');
-    const response = await send({ type: 'START_RUN', dryRun: Boolean(dryRun) });
+    const response = await send(onlyList ?
+      { type: 'APPLY_LIST', previewId, links: $('legacyLinks').value } :
+      { type: cfg.quickMode ? 'START_QUICK' : 'START_RUN', dryRun: Boolean(dryRun) });
     if (!response || !response.ok) {
       setFeedback((response && response.message) || '启动失败，请稍后重试。', 'error');
       await refreshState();
       return;
     }
+    if (cfg.quickMode) switchTab('logs');
     setFeedback(
       dryRun
         ? '试运行已启动：只做筛选和记录，不会点击“立即沟通”。'
@@ -486,6 +598,56 @@
       'success',
     );
     setTimeout(refreshState, 250);
+  }
+
+  async function reloadIdle() {
+    if (!isFull || state.run.active) return;
+    const self = await chrome.tabs.getCurrent();
+    const stored = await chrome.storage.local.get([K.runState,K.history]);
+    if (stored[K.runState]?.active || stored[K.history]?.records.some(r => r.follow?.state === 'checking' &&
+        /正在补发|正在核对简历/.test(r.follow.note))) return setFeedback('请等待当前操作结束。','error');
+    await chrome.storage.local.set({reloadTicket:{mode:'panel', windowId:self.windowId, createdAt:Date.now(),
+      chatId:(await chrome.storage.session.get('followTabId')).followTabId}});
+    chrome.runtime.reload();
+  }
+
+  async function reviewMissing(supplement) {
+    if (state.run.active) return;
+    const records = S.unverifiedRows(state.history, state.run);
+    if (!records.length) return;
+    $('auditNote').textContent = '正在后台核对 ' + records.length + ' 条记录…';
+    $('auditMissing').disabled = $('auditOnly').disabled = true;
+    const result = await send({type:'REVIEW_UNCONFIRMED', runId:state.run.runId,
+      keys:records.map(r=>[r.at,r.key]), supplement});
+    await refreshState();
+    $('auditNote').textContent = result?.message || '未能完成核对，请查看本轮结果。';
+  }
+
+  async function reloadContinue() {
+    const run = state.run;
+    if (!isFull || (!run.active && !S.interruptedByReminder(run)) || run.source !== 'until_limit' || run.stopRequested) return;
+    const self = await chrome.tabs.getCurrent();
+    const work = await chrome.tabs.get(run.tabId);
+    if (work.windowId !== self.windowId || S.requiresVerification(work.url)) {
+      return setFeedback('请在任务所在窗口核对状态，未执行更新。', 'error');
+    }
+    const result = run.active ? await send({type:'STOP_RUN'}) : {ok:true};
+    if (!result?.ok) return setFeedback('未能安全暂停，取消更新。', 'error');
+    const end = Date.now() + 25000;
+    while (Date.now() < end) {
+      await send({type:'WAIT_FOR_UI',ms:500});
+      const data = await chrome.storage.local.get([K.config,K.runState,K.history]);
+      if (data[K.runState]?.active) continue;
+      if (data[K.history]?.records.some(r => r.follow?.state === 'checking' &&
+          /正在补发|正在核对简历/.test(r.follow.note))) continue;
+      const ticket = {runId:run.runId,batchId:run.batchId,windowId:self.windowId,
+        chatId:(await chrome.storage.session.get('followTabId')).followTabId,createdAt:Date.now()};
+      if (!S.canResumeAfterReload(ticket, data[K.runState], data[K.config], Date.now())) break;
+      await chrome.storage.local.set({reloadTicket:ticket});
+      chrome.runtime.reload();
+      return;
+    }
+    setFeedback('任务未安全停止或条件有变化，未执行自动续投。', 'error');
   }
 
   async function stopRun() {
@@ -570,17 +732,22 @@
       record.greetingStatus || '',
       record.greetingText || '',
     ]);
-    const csv = `\ufeff${[headers, ...rows].map((row) => row.map(S.csvEscape).join(',')).join('\r\n')}`;
+    downloadCsv('BOSS投递记录', headers, rows);
+  }
+
+  function downloadCsv(label, headers, rows) {
+    const escapeCell = value => S.csvEscape(/^\s*[=+@-]/.test(value) ? "'" + value : value);
+    const csv = `\ufeff${[headers, ...rows].map((row) => row.map(escapeCell).join(',')).join('\r\n')}`;
     const blob = new Blob([csv], { type: 'text/csv;charset=utf-8' });
     const url = URL.createObjectURL(blob);
     const anchor = document.createElement('a');
     anchor.href = url;
-    anchor.download = `BOSS投递记录_${S.todayKey(new Date())}.csv`;
+    anchor.download = `${label}_${S.todayKey(new Date())}.csv`;
     document.body.appendChild(anchor);
     anchor.click();
     anchor.remove();
     setTimeout(() => URL.revokeObjectURL(url), 1000);
-    setFeedback(`已导出 ${records.length} 条成功投递记录。`, 'success');
+    setFeedback(`已导出 ${rows.length} 条记录。`, 'success');
   }
 
   function formatTime(ts) {
@@ -617,32 +784,75 @@
   }
 
   function updateHero() {
+    roles.summary();
     const today = S.todayKey(new Date());
     const daily = state.history.daily[today] || S.freshDaily();
     const cfg = state.config;
     const max = cfg.limits.dailyMax;
-    $('todayApplied').textContent = String(daily.applied || 0);
+    const reserved = daily.reservations?.length || 0;
+    $('todayApplied').textContent = String(S.quotaUsed(daily) - reserved);
+    $('todayApplied').title = reserved ? '另有 ' + reserved + ' 次点击结果待核实，已预留名额' : '';
     $('todayTarget').textContent = max > 0 ? String(max) : '不限';
     $('todayMatched').textContent = String(daily.matched || 0);
     $('todaySkipped').textContent = String(daily.skipped || 0);
     $('todayFailed').textContent = String(daily.failed || 0);
     let percent = 0;
-    if (max > 0) percent = Math.min(100, ((daily.applied || 0) / max) * 100);
+    if (max > 0) percent = Math.min(100, S.quotaUsed(daily) / max * 100);
     else if ((daily.applied || 0) > 0) percent = 6;
     $('progressBar').style.width = `${percent}%`;
     updateScheduleDisplay();
 
     const run = state.run;
+    $('maintenance').hidden = !isFull || (!run.active && !S.interruptedByReminder(run)) || run.stopRequested || run.source !== 'until_limit';
+    $('idleUpdate').hidden = !isFull || run.active;
+    if (isFull) {
+      const group = run.queue?.length ? (run.queueIndex + 1) + '/' + run.queue.length : '0/0';
+      const sent = state.history.records.filter(r => (r.batchId || r.runId) === (run.batchId || run.runId));
+      const verified = sent.filter(r => r.verifiedAt).length;
+      const review = sent.filter(r => r.follow?.state === 'review').length;
+      const unverified = sent.filter(r => !r.verifiedAt);
+      const outstanding = unverified.filter(r => !r.follow?.greetingClaimed && S.followActive(r)).length;
+      const attachments = sent.filter(r => r.resumeStatus === '会话中已看到本人发送的简历').length;
+      document.title = 'BOSS 自动投递助手 v' + chrome.runtime.getManifest().version + ' · 今日 ' + (S.quotaUsed(daily)-reserved) + '/' + max +
+        (reserved ? ' · 预留 ' + reserved : '') + ' · ' +
+        (run.active ? '运行 ' + group : (run.reason || '空闲')) + ' · 扫描 ' + run.counts.scanned +
+        ' · 沟通 ' + run.counts.applied + ' · 回执 ' + verified + ' · 待补发 ' + outstanding + ' · 待核实 ' + review +
+        ' · 附件 ' + attachments + ' · 失败 ' + run.counts.failed +
+        (unverified.length ? ' · ' + (unverified.at(-1).follow?.note || '等待回执') : '');
+      if (!run.active && run.reason === 'consecutive_failures') {
+        document.title += ' · ' + run.logs.filter(x => x.level === 'error').slice(-3).map(x => x.text.split('｜').at(-1)).join(' / ');
+      }
+      if (run.active && Date.now() - run.heartbeatAt >= 15000) {
+        const title = document.title;
+        chrome.tabs.get(run.tabId).then(tab => {
+          if (title !== document.title) return;
+          const url = tab.pendingUrl || tab.url;
+          const page = S.requiresVerification(url) ? '等待验证' :
+            S.urlMatchesJobQuery(url, run.queue[run.queueIndex]?.url) ? '目标页' : '页面已变化';
+          document.title += ' · ' + page + ' ' + (tab.discarded ? '已休眠' : tab.status) +
+            ' · 上次进度 ' + formatTime(run.heartbeatAt);
+        }).catch(() => {});
+      }
+    }
     const badge = $('runBadge');
     const dot = $('runDot');
     const startBtn = $('startBtn');
+    const limitBtn = $('untilLimitBtn');
+    const quick = $('quickMode').checked;
+    limitBtn.hidden = !quick || run.active;
+    limitBtn.disabled = hydrating || run.active || startingLimit;
+    limitBtn.textContent = startingLimit ? '正在启动…' : '一键投到上限';
+    if (quick) startBtn.textContent = '投 ' + cfg.quickTarget + ' 个';
+    $('quickSteps').textContent = run.active ? '停止搜索后，已沟通岗位仍会按设置跟进。' :
+      '自动沟通 · 补发话术 · 回复后发简历' + (max ? ' · 今日上限 ' + max + ' 个' : ' · 本地不限量');
     const dryBtn = $('dryBtn');
     const stopBtn = $('stopBtn');
+    startBtn.hidden = dryBtn.hidden = run.active;
     badge.className = 'badge';
     dot.className = 'dot';
     if (run.active) {
       badge.classList.add('badge-running');
-      badge.textContent = run.dryRun ? '试运行中' : '运行中';
+      badge.textContent = run.source === 'until_limit' ? '投到上限中' : run.dryRun ? '试运行中' : '运行中';
       dot.classList.add('is-running');
       startBtn.disabled = true;
       dryBtn.disabled = true;
@@ -651,11 +861,11 @@
       $('runMessage').textContent = run.current || '正在运行…';
       $('runCounts').textContent = S.summarizeRun(run);
     } else {
-      startBtn.disabled = false;
-      dryBtn.disabled = false;
+      startBtn.disabled = startingLimit || hydrating;
+      dryBtn.disabled = startingLimit || hydrating;
       stopBtn.hidden = true;
       if (run.startedAt) {
-        const okReasons = ['search_exhausted', 'dry_run_done', 'stopped', 'daily_limit_local'];
+        const okReasons = ['search_exhausted', 'dry_run_done', 'stopped', 'daily_limit_local', 'goal_met'];
         const success = okReasons.includes(run.reason) || (run.dryRun && run.reason === 'dry_run_done');
         badge.classList.add(run.reason === 'platform_limit' || run.reason === 'challenge' || run.reason === 'login_required' || run.reason === 'consecutive_failures' || run.reason === 'script_error' ? 'badge-warn' : (success ? 'badge-success' : 'badge-idle'));
         badge.textContent = run.dryRun && run.reason === 'dry_run_done' ? '试运行完成' : (run.reason === 'stopped' ? '已停止' : '已结束');
@@ -703,16 +913,59 @@
     setFeedback(result?.message || '无法核验，请检查消息页。', result?.ok ? 'success' : 'error');
   }
 
+  let followKey = '';
+  // 没有本人话术回执的记录优先，其次是有回执但后续跟进需要复查的记录。
+  function byAttention(a, b) {
+    const rank = r => !r.verifiedAt ? 0 : r.follow?.state === 'review' ? 1 : 2;
+    return rank(a) - rank(b) || b.at - a.at;
+  }
+
+  function renderFollow() {
+    const entries = state.history.records.filter(r => r.follow && (S.followActive(r) || r.follow.state === 'review')).sort(byAttention);
+    const key = JSON.stringify([state.run.active, entries.map(r => [r.at, r.follow.state, r.follow.note])]);
+    if (key === followKey) return;
+    followKey = key;
+    const host = $('followList');
+    host.replaceChildren();
+    host.hidden = !entries.length;
+    if (!entries.length) return;
+    const heading = document.createElement('h2');
+    heading.textContent = '自动跟进 · ' + entries.length;
+    host.append(heading);
+    for (const record of entries) {
+      const line = document.createElement('div');
+      line.className = record.follow.state === 'review' ? 'follow-row needs-check' : 'follow-row';
+      const status = document.createElement('p');
+      status.textContent = (record.follow.state === 'review' ? '待核实 · ' : '') + record.follow.note;
+      line.append(record.company + ' · ' + record.title, status);
+      for (const [action, label] of [['check', '立即检查并继续'], ['stop', '停止跟进']]) {
+        const button = document.createElement('button');
+        button.type = 'button';
+        button.textContent = label;
+        button.className = 'btn btn-line';
+        button.disabled = state.run.active;
+        button.addEventListener('click', async () => {
+          const result = await send({ type: 'FOLLOW_CONTROL', action, at: record.at, key: record.key });
+          if (!result?.ok) setFeedback(result?.message || '请刷新后再试', 'error');
+        });
+        line.append(button);
+      }
+      host.append(line);
+    }
+  }
+
   let pendingKey = '';
   function renderPending() {
+    renderFollow();
     const latest = state.history.records.at(-1);
     $('receiptCard').hidden = !latest?.greetingText;
     if (latest?.greetingText) {
       $('receiptJob').textContent = latest.company + ' · ' + latest.title;
-      $('receiptStatus').textContent = latest.greetingStatus + '｜' + latest.resumeStatus;
+      $('receiptStatus').textContent = [latest.greetingStatus, latest.resumeStatus,
+        !S.followActive(latest) && latest.follow?.state !== 'review' && latest.follow?.note].filter(Boolean).join('｜');
       $('checkReceipt').disabled = state.run.active;
     }
-    const pending = state.history.records.filter(record => record.greetingStatus === '待补发').reverse();
+    const pending = state.history.records.filter(record => record.greetingStatus === '待补发' && !S.followActive(record)).reverse();
     const key = state.run.active + ':' + pending.map(record => record.at).join(',');
     if (pendingKey === key) return;
     pendingKey = key;
@@ -741,37 +994,100 @@
     }
   }
 
+  function candidateFields(row) {
+    return [row.title, row.company, row.area, row.experience, row.education, row.skills.join(' / ')];
+  }
+
+  function renderCandidates(run) {
+    $('candidatePanel').hidden = !run.quick;
+    if (!run.quick) return;
+    const items = run.pool || run.candidates || [];
+    $('candidateTitle').textContent = run.pool ? '指定列表 · ' + items.length : '候选职位 · ' + run.counts.matched;
+    $('listActions').hidden = run.active || !items.length || (!run.dryRun && !run.pool) || run.reason === 'goal_met';
+    $('legacyLabel').hidden = !items.some(row => !row.jobId);
+    $('applyList').textContent = run.pool ? '仅重试本列表未沟通岗位' : '只投本列表';
+    $('exportCandidates').disabled = !items.length;
+    $('candidateHint').textContent = (run.dryRun ? '仅筛选，未发消息。' : '沟通与附件状态见下方日志。') +
+      (run.counts.matched > items.length ? '显示最近 200 条。' : '') + '未注明的字段显示为 —。';
+    const rows = document.createDocumentFragment();
+    for (const item of items) {
+      const tr = document.createElement('tr');
+      for (const field of candidateFields(item)) {
+        const td = document.createElement('td');
+        td.textContent = field || '—';
+        tr.append(td);
+      }
+      rows.append(tr);
+    }
+    $('candidateRows').replaceChildren(rows);
+  }
+
+  let batchKey = '';
+  function renderBatch(run) {
+    const missing = S.unverifiedRows(state.history,run);
+    $('auditOnly').disabled = $('auditMissing').disabled = run.active || !missing.length;
+    const rows = run.quick && !run.dryRun ? state.history.records.filter(r => (r.batchId || r.runId) === (run.batchId || run.runId)) : [];
+    const key = JSON.stringify([run.runId, rows.map(r => [r.key, !!r.verifiedAt, r.greetingStatus, r.resumeStatus, r.follow?.state,r.auditNote])]);
+    if (key === batchKey) return;
+    batchKey = key;
+    $('batchReceipt').hidden = !rows.length;
+    const verified = rows.filter(r => r.verifiedAt).length;
+    const attachments = rows.filter(r => r.resumeStatus === '会话中已看到本人发送的简历').length;
+    const review = rows.filter(r => r.follow?.state === 'review').length;
+    $('batchSummary').textContent = '已沟通 ' + rows.length + ' · 话术有回执 ' + verified +
+      ' · 暂无回执 ' + (rows.length - verified) + ' · 已核实附件 ' + attachments +
+      ' · 跟进待核实 ' + review;
+    $('batchRows').replaceChildren(...rows.sort(byAttention).map(r => {
+      const row = document.createElement('div');
+      const review = r.follow?.state === 'review';
+      if (review || !r.verifiedAt) row.className = 'needs-check';
+      row.textContent = [r.company, r.title, r.greetingStatus, r.resumeStatus,
+        !r.verifiedAt && r.auditNote ? r.auditNote : review ? r.follow.note : ''].filter(Boolean).join('｜');
+      return row;
+    }));
+  }
+
   function renderLogs() {
     renderPending();
     const run = state.run;
+    renderBatch(run);
     const logs = Array.isArray(run.logs) ? run.logs : [];
     const key = `${run.runId || 'none'}:${logs.length}:${logs.at(-1)?.t}:${run.active}:${run.finishedAt || 0}`;
     $('logCount').textContent = String(logs.length);
     if (key === logRenderKey) return;
     logRenderKey = key;
+    renderCandidates(run);
     const single = $('singleResult');
     single.replaceChildren();
     single.hidden = run.active || !run.dryRun || run.reason !== 'single_ready' || !run.single;
     $('previewOne').disabled = Boolean(run.active);
     if (!single.hidden) {
       const item = logs.find(row => row.preview);
+      const label = document.createElement('label');
+      label.className = 'check-row';
+      const follow = document.createElement('input');
+      follow.type = 'checkbox';
+      follow.id = 'followOne';
+      follow.disabled = !run.single.contact || run.configSnapshot?.greeting?.mode !== 'auto';
+      label.append(follow, follow.disabled ? '未识别招聘方称呼或非自动模式，跟进不可用' :
+        '仅此岗自动补发交流词，收到对方文字回复后发简历');
       const button = document.createElement('button');
       button.id = 'applyOne';
       button.className = 'btn btn-line';
       button.textContent = '只投这一岗';
       button.addEventListener('click', () => armThenRun('applyOne', async () => {
-        const result = await send({ type: 'APPLY_ONE', previewId: run.runId });
+        const result = await send({ type: 'APPLY_ONE', previewId: run.runId, autoFollow: follow.checked });
         if (!result?.ok) setFeedback(result?.message || '未能启动单岗任务。', 'error');
       }));
       single.append(document.createTextNode(run.single.company + ' · ' + run.single.title),
-        preview(item?.preview || '', '查看本次交流词'), button);
+        preview(item?.preview || '', '查看本次交流词'), label, button);
     }
 
     const summary = $('lastRunSummary');
     if (!run.startedAt) {
       summary.textContent = '暂无运行记录。保存筛选条件后，先点“仅试运行”检查匹配结果。';
     } else {
-      const sourceLabel = run.source === 'single' ? '单岗' : run.source === 'schedule' ? '每日定时' : run.source === 'os-task' ? '系统任务' : '手动';
+      const sourceLabel = run.source === 'until_limit' ? '投到上限' : run.pool ? '限定列表' : run.quick ? '快速筛选' : run.source === 'single' ? '单岗' : run.source === 'schedule' ? '每日定时' : run.source === 'os-task' ? '系统任务' : '手动';
       summary.textContent = `${formatDateTime(run.startedAt)} · ${run.dryRun ? '试运行' : '投递'} · ${sourceLabel}｜${run.message || run.current || '已结束'}`;
     }
 

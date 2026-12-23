@@ -5,7 +5,7 @@ $projectRoot = Split-Path -Parent $PSScriptRoot
 $extensionDir = Join-Path $projectRoot "extension"
 
 $manifest = Get-Content -LiteralPath (Join-Path $extensionDir "manifest.json") -Raw -Encoding UTF8 | ConvertFrom-Json
-foreach ($file in @($manifest.background.service_worker, $manifest.action.default_popup) + @($manifest.content_scripts | ForEach-Object { $_.js })) {
+foreach ($file in @($manifest.background.service_worker, $manifest.action.default_popup, 'popup/roles.js', 'popup/workspace.css', 'lib/profiles.js', 'lib/follow.js', 'lib/watchdog.js') + @($manifest.content_scripts | ForEach-Object { $_.js })) {
   if (-not (Test-Path -LiteralPath (Join-Path $extensionDir $file) -PathType Leaf)) {
     throw "缺少扩展文件 $file"
   }
@@ -14,7 +14,7 @@ Write-Host "BOSS 自动投递助手 v$($manifest.version)"
 Write-Host "1. 在 Edge 扩展页打开右上角「开发人员模式」。"
 Write-Host "2. 已安装请点击「重新加载」。首次加载请选择解压缩的目录 $extensionDir"
 Write-Host "3. 把「BOSS 自动投递助手」固定到工具栏，打开弹窗设置条件。"
-Write-Host "4. 先点「仅试运行」检查筛选结果，再点「开始投递」。"
+Write-Host "4. 点「仅筛选」预览岗位。准备好真实沟通后点「一键投到上限」，或点右侧的定量按钮。"
 
 $edgeCandidates = @(
   (Join-Path ${env:ProgramFiles(x86)} "Microsoft\Edge\Application\msedge.exe"),

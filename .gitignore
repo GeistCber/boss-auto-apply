@@ -1,6 +1,7 @@
 node_modules/
 logs/
 tests/artifacts/
+dist/
 *.tmp
 prompt.md
 docs/prompt-journal/

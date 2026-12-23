@@ -161,6 +161,30 @@ button { cursor: pointer; }
 .run-counts { margin-top: 2px; font-size: 11px; color: rgba(224, 255, 250, 0.7); min-height: 16px; }
 
 .hero-actions { display: flex; gap: 8px; margin-top: 10px; }
+.hero-actions [hidden] { display: none; }
+.hero-actions .btn-danger { flex: 1; }
+#untilLimitBtn { font-size: 14px; }
+#quickSteps { color: #d0f6eb; font-size: 11px; margin: 7px 0 0; }
+.quick-fields { display: flex; flex-wrap: wrap; gap: 5px; }
+.quick-fields span { padding: 3px 8px; color: #075d55; background: #e5f7f4; border-radius: 6px; font-size: 12px; }
+#quickRules p { margin: 7px 0 0; font-size: 12px; }
+.goal-controls { display:flex; gap:20px; align-items:center; margin-bottom:10px; font-size:12px; }
+.goal-controls > label { width:105px; font-weight:600; }
+.goal-controls input[type=number] { margin-top:4px; }
+.degree-options { display:flex; gap:9px; margin-top:6px; }
+.degree-options label { display:flex; align-items:center; gap:3px; cursor:pointer; }
+#applyList { background:var(--teal-dark); color:white; margin-top:7px; }
+#batchRows div { padding:7px 0; font-size:12px; border-bottom:1px solid var(--line); }
+#batchRows, #followList { max-height: 310px; overflow-y:auto; }
+#batchRows .needs-check, #followList .needs-check p { color:#9b4a0b; }
+.batch-summary { padding:7px 10px; color:var(--teal-deep); background:#edf7f4; border-radius:6px; line-height:1.7; font-size:12px; }
+.candidate-scroll { max-height: 300px; overflow: auto; }
+#candidateTable { border-collapse: collapse; text-align: left; width: 100%; min-width: 610px; font-size: 12px; }
+#candidateTable th { position: sticky; top: 0; background: #edf7f4; color: #18594f; white-space: nowrap; }
+#candidateTable :is(th,td) { padding: 7px; border-bottom: 1px solid var(--line); overflow-wrap: anywhere; }
+#candidateTable td:first-child { font-weight: 600; width: 24%; }
+#candidateTable td:nth-child(4) { min-width: 77px; }
+body.is-full .candidate-scroll { max-height: 450px; }
 .btn {
   border: 1px solid transparent;
   border-radius: 9px;
@@ -307,6 +331,10 @@ summary { cursor: pointer; font-weight: 600; }
 #pendingItems .btn-soft { background: #e5f7f4; border-color: #c3e9e3; color: #075d55; }
 #pendingItems .btn-soft:hover:not(:disabled) { background: #cfefe9; }
 .log-diagnostics { padding: 4px 0; color: #a1c4bf; }
+.follow-row { margin-top: 8px; border-top: 1px solid var(--line); padding: 8px 0; font-size: 12px; }
+.follow-row p { color: var(--teal-dark); margin: 4px 0 8px; }
+.follow-row .btn { margin-right: 8px; }
+#singleResult .check-row { margin: 10px 0; }
 details .btn { margin: 4px 6px 4px 0; padding: 5px 10px; }
 .log-text summary { color: #afe8d4; }
 .log-row.level-success .log-text { color: #8ef0ce; }

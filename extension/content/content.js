@@ -77,7 +77,9 @@
   const processedKeys = new Set();
   const IS_TOP = (() => { try { return window.top === window; } catch (_error) { return true; } })();
 
-  const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+  const sleep = (ms) => document.hidden && (activeRunId || new URL(getEffectiveHref()).searchParams.has('bossRun'))
+    ? chrome.runtime.sendMessage({ type: 'WAIT_FOR_UI', ms })
+    : new Promise(resolve => setTimeout(resolve, ms));
 
   function getTopHref() {
     try { return window.top.location.href; } catch (_error) { return location.href; }
@@ -396,6 +398,13 @@
     const storedConfig = await chrome.storage.local.get(K.config);
     const cfg = S.normalizeConfig(initialRun.configSnapshot || storedConfig[K.config]);
     const target = initialRun.queue[initialRun.queueIndex];
+    const restricted = initialRun.source === 'list';
+    const allowed = restricted ? initialRun.pool?.filter(row =>
+      row.searchUrl === target?.url && !initialRun.completedIds?.includes(row.jobId)) : null;
+    if (restricted && (!allowed?.length || !initialRun.quick || !initialRun.goal)) {
+      await finishRun('invalid_pool', '指定列表不可用，未联系其他职位。');
+      return;
+    }
     if (!target) {
       await finishRun('config_invalid', '没有可用的搜索任务。');
       return;
@@ -407,7 +416,7 @@
       run.logs.push(S.makeLog('info', `进入搜索：${targetLabel}`));
     });
 
-    if (!layoutDiagnosticsLogged) {
+    if (!initialRun.quick && !layoutDiagnosticsLogged) {
       layoutDiagnosticsLogged = true;
       try {
         const diagnostics = collectLayoutDiagnostics();
@@ -420,24 +429,35 @@
     }
 
     let consecutiveFailures = 0;
+    let missingPanels = 0;
     let scrollMisses = 0;
     const cardCache = new WeakMap();
+    let lastSlot = Date.now();
 
     while (true) {
-      if (await shouldStop()) {
+      if (stopping) {
         await finishRun('stopped', '已手动停止任务。');
         return;
       }
-      const currentRun = await getRun();
+      const snapshot = await chrome.storage.local.get([K.runState, K.history]);
+      const currentRun = S.normalizeRunState(snapshot[K.runState]);
       if (!currentRun.active || currentRun.stopRequested || currentRun.runId !== activeRunId) {
         await finishRun('stopped', '已手动停止任务。');
         return;
       }
       const today = S.todayKey(new Date());
-      const history = await getHistory();
+      if (currentRun.source === 'until_limit' && today !== S.todayKey(new Date(currentRun.startedAt))) {
+        await finishRun('day_ended', '已跨过本地午夜，停止本轮投递，未自动使用次日名额。');
+        return;
+      }
+      const history = snapshot[K.history] || S.clearHistory();
       const daily = history.daily[today] || S.freshDaily();
-      if (!currentRun.dryRun && cfg.limits.dailyMax > 0 && daily.applied >= cfg.limits.dailyMax) {
-        await finishRun('daily_limit_local', `今日已达到设定上限 ${cfg.limits.dailyMax} 次，明天继续。`);
+      if (currentRun.goal && currentRun.counts.applied >= currentRun.goal) {
+        await finishRun('goal_met', '本轮已建立 ' + currentRun.goal + ' 次沟通，达到目标，停止搜索。');
+        return;
+      }
+      if (!currentRun.dryRun && cfg.limits.dailyMax > 0 && S.quotaUsed(daily) >= cfg.limits.dailyMax) {
+        await finishRun('daily_limit_local', `已达到本地每日上限 ${cfg.limits.dailyMax} 次，本轮已停止。`);
         return;
       }
       if (currentRun.dryRun && currentRun.counts.scanned >= cfg.limits.dryRunMax) {
@@ -454,6 +474,11 @@
         await finishRun('query_changed', '搜索词或城市已变化，停止当前任务。');
         return;
       }
+      if (currentRun.autoFollow && !currentRun.single && Date.now() - lastSlot > 30000) {
+        await followSlot();
+        lastSlot = Date.now();
+        continue;
+      }
       const cards = getJobCards();
       const single = currentRun.single;
       if (currentRun.source === 'single' && (!single?.jobId || single.url !== target.url)) {
@@ -461,25 +486,62 @@
         return;
       }
       let picked = null;
+      const batch = [];
+      const remaining = currentRun.dryRun ? cfg.limits.dryRunMax - currentRun.counts.scanned : Infinity;
       for (const card of cards) {
+        if (batch.length >= Math.min(60, remaining)) break;
         const identity = card.querySelector('a[href*="/job_detail/"]')?.href;
         if (identity && cardCache.get(card) === identity) continue;
-        const info = extractCardInfo(card);
+        const info = extractCardInfo(card, currentRun.quick);
+        if (restricted && !allowed.some(row => S.poolMatches(row, info))) continue;
         if (single && info.jobId !== single.jobId) continue;
         if (!info.title) continue;
         if (identity && info.jobId) cardCache.set(card, identity);
         const key = S.jobKey(info);
         if (!key || processedKeys.has(key)) continue;
         processedKeys.add(key);
+        if (currentRun.quick) {
+          const reason = S.quickReject(info, cfg, history.seen, target.keyword);
+          const evaluation = reason ? null : S.evaluateJob(info, cfg);
+          const greeting = evaluation?.pass ? S.quickGreeting(info, cfg.greeting.includeClosing, Infinity, cfg.roleBook) : null;
+          const reject = reason || evaluation?.reasons[0] || (!info.jobId || !info.company ? '无法核对职位或公司' :
+            !greeting ? '卡片未匹配交流词' : '');
+          if (reject || currentRun.dryRun) {
+            batch.push({ info, key, reject, greeting });
+            continue;
+          }
+          picked = { card, info, key, greeting, evaluation };
+          break;
+        }
         picked = { card, info, key };
         break;
       }
 
+      if (batch.length) {
+        await recordCards(batch, currentRun.dryRun);
+        if (!picked || stopping) continue;
+      }
       if (picked) {
         scrollMisses = 0;
-        const outcome = await processCard(picked.card, picked.info, picked.key, cfg, Boolean(currentRun.dryRun), history.seen);
+        const outcome = await processCard(picked.card, picked.info, picked.key, cfg, Boolean(currentRun.dryRun), history.seen, picked);
         if (outcome.stop) {
           await finishRun(outcome.stop.code, outcome.stop.message);
+          return;
+        }
+        if (outcome.returnToList) {
+          // 仅返回同一搜索组，已写入去重的岗位不会再次沟通。
+          const saved = await patchRun(r => {
+            if (r.stopRequested) return;
+            r.mismatchRestart = r.queueIndex;
+            r.navigating = true;
+            r.queryOwner = null;
+            r.current = '正在返回职位列表，已跳过经历不匹配的岗位';
+          });
+          if (!saved || saved.stopRequested) {
+            await finishRun('stopped','已停止任务。');
+            return;
+          }
+          navigateTo(S.appendRunToken(target.url,activeRunId));
           return;
         }
         if (single) {
@@ -488,9 +550,16 @@
             ready ? '已核对指定职位，未发起沟通。' : outcome.applied ? '指定职位已建立沟通，单岗任务结束。' : '指定职位未提交，详见日志。');
           return;
         }
+        missingPanels = outcome.noPanel ? missingPanels + 1 : 0;
         if (outcome.failure) {
           consecutiveFailures += 1;
           if (consecutiveFailures >= cfg.limits.consecutiveFailures) {
+            if (initialRun.source === 'until_limit' && !initialRun.dryRun &&
+                missingPanels === consecutiveFailures && !detectGlobalBlock() &&
+                !findUnknownBlockingDialog(getOverlayState()) && !await shouldStop()) {
+              const recovered = await chrome.runtime.sendMessage({ type:'RECOVER_DETAIL', runId:activeRunId }).catch(() => null);
+              if (recovered?.ok) return;
+            }
             await finishRun('consecutive_failures', `连续 ${consecutiveFailures} 次失败，已安全停止，请查看日志。`);
             return;
           }
@@ -498,9 +567,18 @@
           consecutiveFailures = 0;
         }
         if (outcome.applied) {
-          const reachedLimit = cfg.limits.dailyMax && daily.applied + 1 >= cfg.limits.dailyMax;
-          if (!reachedLimit) await interruptibleSleep(randomInt(cfg.delays.minSeconds * 1000, cfg.delays.maxSeconds * 1000));
-        } else if (!outcome.prefiltered && !currentRun.dryRun) {
+          if (currentRun.goal && runLocal.counts.applied >= currentRun.goal) continue;
+          const reachedLimit = cfg.limits.dailyMax && S.quotaUsed(daily) + 1 >= cfg.limits.dailyMax;
+          if (!reachedLimit) {
+            const until = Date.now() + randomInt(cfg.delays.minSeconds * 1000, cfg.delays.maxSeconds * 1000);
+            if (currentRun.autoFollow) {
+              await followSlot();
+              lastSlot = Date.now();
+            }
+            await interruptibleSleep(until - Date.now());
+            if (currentRun.autoFollow && !stopping) await followSlot();
+          }
+        } else if (!outcome.prefiltered && !currentRun.dryRun && !currentRun.quick) {
           await interruptibleSleep(randomInt(450, 1100));
         }
         continue;
@@ -514,7 +592,9 @@
         await sleep(300);
         continue;
       }
-      const grown = await loadMore(cfg);
+      const listDone = (restricted && allowed.every(row => processedKeys.has(S.jobKey(row)))) ||
+        (currentRun.source === 'until_limit' && listExhausted());
+      const grown = !listDone && await loadMore(cfg);
       if (grown) {
         scrollMisses = 0;
         if (stopping) {
@@ -524,7 +604,7 @@
         continue;
       }
       scrollMisses += 1;
-      if (scrollMisses >= cfg.limits.maxScrollAttempts) {
+      if (listDone || scrollMisses >= cfg.limits.maxScrollAttempts) {
         const queueIndex = currentRun.queueIndex;
         const nextIndex = queueIndex + 1;
         if (nextIndex < currentRun.queue.length) {
@@ -543,12 +623,48 @@
           'search_exhausted',
           currentRun.dryRun
             ? '试运行完成：所有搜索词已扫描，未发起任何沟通。'
-            : '所有搜索词已扫描完，暂无更多符合条件的新职位。',
+            : currentRun.goal ? (restricted ? '指定列表已结束' : '所有搜索词已扫描完') +
+              '，已沟通 ' + currentRun.counts.applied + '/' + currentRun.goal + '，还差 ' +
+              (currentRun.goal - currentRun.counts.applied) + ' 个。' : '所有搜索词已扫描完，暂无更多符合条件的新职位。',
         );
         return;
       }
       await interruptibleSleep(700);
     }
+  }
+
+  async function followSlot() {
+    if (!stopping) await chrome.runtime.sendMessage({ type: 'FOLLOW_SLOT', runId: activeRunId });
+  }
+
+  function addCandidate(run, info, greeting) {
+    if (!run.quick) return;
+    run.candidates ||= [];
+    run.candidates.push({ jobId: info.jobId, searchUrl: run.queue[run.queueIndex].url,
+      title: info.title, company: info.company, area: info.area,
+      experience: info.experience, education: info.education, skills: info.tags, direction: greeting.label });
+    if (run.candidates.length > 200) run.candidates.shift();
+  }
+
+  async function recordCards(batch, dry) {
+    const skipped = batch.filter(row => row.reject);
+    await patchRun(run => {
+      run.counts.scanned += batch.length;
+      run.counts.skipped += skipped.length;
+      run.counts.matched += batch.length - skipped.length;
+      for (const { info, reject, greeting } of batch) {
+        if (!reject) addCandidate(run, info, greeting);
+        run.logs.push(S.makeLog(reject ? 'skip' : 'match',
+          (reject ? '跳过' : '[仅筛选]') + '：' + formatJob(info) + '｜' + (reject || greeting.label)));
+      }
+      run.current = '已扫描 ' + run.counts.scanned + ' 个职位，匹配 ' + run.counts.matched + ' 个';
+    });
+    if (!dry && skipped.length) await mutateHistory(history => {
+      S.incrementDaily(history, S.todayKey(new Date()), 'skipped', skipped.length);
+      for (const { info, key } of skipped) {
+        if (info.alreadyContacted && !history.seen[key]) S.markSeen(history, key, 'exists', Date.now(), info);
+      }
+    });
   }
 
   function formatJob(job) {
@@ -578,6 +694,7 @@
     const resume = evaluation.profile && evaluation.profile.resumeName ? `｜简历：${evaluation.profile.resumeName}` : '';
     await patchRun((run) => {
       run.counts.matched += 1;
+      addCandidate(run, job, greeting);
       const reason = greeting ? greeting.label + '（' + greeting.hits.join('、') + '）' : '未命中明确方向';
       const log = S.makeLog('match', `${run.dryRun ? '[试运行·匹配]' : '匹配'}：${formatJob(job)}${resume}｜话术：${reason}`);
       if (greeting) log.preview = greeting.text;
@@ -604,7 +721,10 @@
     });
     await mutateHistory((history) => {
       S.incrementDaily(history, today, 'applied');
+      if (delivery.quota) S.reconcileQuota(history.daily[today], delivery.quota);
       S.addRecord(history, {
+        runId: activeRunId,
+        batchId: runLocal.batchId || activeRunId,
         at: now,
         date: today,
         key,
@@ -621,6 +741,16 @@
         greetingLabel: greeting?.label || '',
         greetingText: greeting?.text || '',
         greetingStatus,
+        ...(runLocal.autoFollow && job.contact && greeting && job.jobId ? {
+          follow: {
+            contact: job.contact,
+            newest: runLocal.configSnapshot.filters.resume.useNewest,
+            state: 'queued',
+            note: '等待核对目标会话',
+            greetingClaimed: delivery.filled,
+            resumeClaimed: Boolean(delivery.resume),
+          },
+        } : {}),
         matchedTags: evaluation.matchedTags || [],
         matchedResumeTags: (evaluation.profile && evaluation.profile.matchedTags) || [],
         message: message || '',
@@ -672,7 +802,8 @@
       return { error: '招呼框不可用、不唯一或已有草稿，已保留原内容。' };
     }
     const limit = field.getAttribute('maxlength') ?? field.dataset.maxlength;
-    const greeting = S.chooseGreeting(job, cfg.greeting.includeClosing, limit == null ? Infinity : Number(limit));
+    const choose = runLocal.quick ? S.quickGreeting : S.chooseGreeting;
+    const greeting = choose(job, cfg.greeting.includeClosing, limit == null ? Infinity : Number(limit), cfg.roleBook);
     if (!greeting) return { error: '话术方向不明确或字数限制过短，请手动确认。' };
     return { field, greeting };
   }
@@ -696,13 +827,13 @@
     return greetingIntact(entry);
   }
 
-  async function processCard(card, info, key, cfg, dryRun, seen) {
+  async function processCard(card, info, key, cfg, dryRun, seen, picked) {
     await patchRun((run) => {
       run.counts.scanned += 1;
       run.current = `查看：${formatJob(info)}`;
     });
 
-    const pre = S.getPrefilterReject(
+    const pre = !picked.evaluation && S.getPrefilterReject(
       { ...info, cardText: info.rawText },
       cfg,
       seen,
@@ -714,20 +845,37 @@
 
     const previous = getDetailInfo();
     const previousSig = previous ? previous.signature : '';
+    if (runLocal.quick && (!card.isConnected || !S.poolMatches(info, extractCardInfo(card, true)))) {
+      await recordSkipped(info, key, '卡片已更新，未点击');
+      return { applied: false };
+    }
     if (stopping || !card.isConnected) return { failure: false, applied: false };
     safeClick(card);
     let detail = await waitForDetail(info, previousSig, Math.min(2200, cfg.delays.detailSeconds * 1000));
     if (!detail) {
-      const inner = card.querySelector('.job-card-body, .job-card-left, .job-info');
-      if (!stopping && inner && inner !== card && inner.isConnected) {
-        safeClick(inner);
+      const block = detectGlobalBlock();
+      if (block) return { stop: block };
+      const refreshed = card.isConnected ? card : getJobCards().find(node =>
+        node.querySelector('a[href*="/job_detail/"]')?.pathname === '/job_detail/' + info.jobId + '.html');
+      if (!stopping && refreshed && S.poolMatches(info, extractCardInfo(refreshed, runLocal.quick))) {
+        const inner = refreshed.querySelector('.job-card-body, .job-info');
+        if (!matchesDetail(info, getDetailInfo())) safeClick(inner || refreshed);
         detail = await waitForDetail(info, previousSig, cfg.delays.detailSeconds * 1000);
       }
     }
     if (stopping) return { stop: { code: 'stopped', message: '已停止任务。' } };
     if (!detail) {
-      await recordFailed(info, '未能确认岗位详情，可能加载过慢或与职位不一致');
-      return { failure: true, applied: false };
+      const block = detectGlobalBlock();
+      if (block) return { stop: block };
+      const fresh = getDetailInfo();
+      if (matchesDetail(info, fresh) && (fresh.alreadyContacted || (runLocal.quick && !fresh.contact && fresh.action.kind === 'immediate'))) {
+        await recordSkipped(info, key, fresh.alreadyContacted ? '已建立沟通' : '该职位未显示可唯一核对的招聘方称呼');
+        return { applied: false };
+      }
+      const reason = !fresh ? '未加载详情面板' : !matchesDetail(info, fresh) ? '详情与卡片不一致' :
+        fresh.action.kind === 'none' ? '详情无可用沟通入口' : '无法确认已切换到目标岗位';
+      await recordFailed(info, reason);
+      return { failure: true, applied: false, noPanel: !fresh };
     }
 
     const mergedTitle = detail.title && (!info.title || S.norm(detail.title).includes(S.norm(info.title)))
@@ -751,7 +899,7 @@
       cardText: info.rawText,
     };
 
-    const evaluation = S.evaluateJob(job, cfg);
+    const evaluation = picked.evaluation || S.evaluateJob(job, cfg);
     const unrelated = S.unrelatedSearchHit(job, runLocal.queue[runLocal.queueIndex].keyword);
     if (!evaluation.pass || unrelated) {
       const reason = evaluation.reasons[0] || unrelated || '不符合筛选条件';
@@ -759,7 +907,7 @@
       return { failure: false, applied: false };
     }
 
-    const greeting = S.chooseGreeting(job, cfg.greeting.includeClosing);
+    const greeting = picked.greeting || S.chooseGreeting(job, cfg.greeting.includeClosing, Infinity, cfg.roleBook);
     const delivery = { greeting, filled: false, resume: '' };
     const entry = inspectGreeting(getDetailContainer(), job, cfg);
     if (cfg.greeting.mode === 'strict' && !entry.field) {
@@ -767,9 +915,13 @@
       return { failure: false, applied: false };
     }
     if (entry.field) delivery.greeting = entry.greeting;
+    if (runLocal.autoFollow && (!job.jobId || !job.company || !job.contact || !delivery.greeting)) {
+      await recordSkipped(job, key, '自动跟进需要可核对的职位、公司、招聘方和交流词');
+      return { applied: false };
+    }
     if (runLocal.single) {
       const wanted = runLocal.single;
-      const identity = { title: job.title, company: job.company, greeting: delivery.greeting?.id };
+      const identity = { title: job.title, company: job.company, greeting: delivery.greeting?.id, contact: job.contact };
       if (job.jobId !== wanted.jobId || !identity.company || !identity.greeting || entry.error ||
           detail.action.kind !== 'immediate' || (!dryRun && Object.keys(identity).some(k => identity[k] !== wanted[k]))) {
         await recordSkipped(job, key, entry.error || '职位、公司、话术或沟通状态未通过单岗核对');
@@ -795,9 +947,12 @@
     const target = runLocal.queue[runLocal.queueIndex];
     const ready = () => {
       const fresh = getDetailInfo();
-      return !stopping && S.urlMatchesJobQuery(getEffectiveHref(), target.url) &&
+      return !stopping && (!runLocal.goal || runLocal.counts.applied < runLocal.goal) &&
+        (runLocal.source !== 'until_limit' || S.todayKey(new Date()) === S.todayKey(new Date(runLocal.startedAt))) &&
+        (runLocal.source !== 'list' || (!runLocal.completedIds.includes(job.jobId) && runLocal.pool?.some(row => S.poolMatches(row, job)))) &&
+        S.urlMatchesJobQuery(getEffectiveHref(), target.url) &&
         matchesDetail(info, fresh) && fresh.content === detail.content && fresh.address === detail.address &&
-        fresh.detailId === detail.detailId && fresh.detailCompany === detail.detailCompany &&
+        fresh.detailId === detail.detailId && fresh.detailCompany === detail.detailCompany && fresh.contact === detail.contact &&
         fresh.tags.join('|') === detail.tags.join('|') &&
         fresh.action.kind === 'immediate' && fresh.action.element === action.element &&
         !detectGlobalBlock() && !findUnknownBlockingDialog(getOverlayState()) && !findSuccessFeedback(getOverlayState());
@@ -814,6 +969,9 @@
     }
 
     const feedback = await handleApplyFeedback(job, evaluation.profile, cfg, delivery);
+    if (delivery.quota && feedback.status !== 'applied') {
+      await mutateHistory(h => S.reconcileQuota(S.ensureDaily(h, S.todayKey(new Date())), delivery.quota));
+    }
     if (feedback.status === 'stop') {
       if (feedback.code === 'platform_limit' || feedback.beforeSelection) await releasePending(key);
       else feedback.message += ' 该职位已标为待核实，不自动重试。';
@@ -821,7 +979,7 @@
     }
     if (feedback.status === 'unavailable') {
       await recordUnavailable(job, key, feedback.message);
-      return { failure: false, applied: false };
+      return { failure: false, applied: false, returnToList:feedback.returnToList };
     }
     if (feedback.status === 'failed') {
       await recordFailed(job, feedback.message);
@@ -953,19 +1111,22 @@
         }
       }
     }
-    const unique = Array.from(new Set(raw));
-    const outermost = unique.filter((element) => {
+    const unique = new Set(raw);
+    const outermost = [...unique].filter((element) => {
       if (!isVisible(element)) return false;
       if (clean(element.innerText || element.textContent).length <= 10) return false;
       if (!element.querySelector('.job-name, .job-title, [class*="job-title"]')) return false;
-      return !unique.some((other) => other !== element && other.contains(element));
+      for (let parent = element.parentElement; parent; parent = parent.parentElement) {
+        if (unique.has(parent)) return false;
+      }
+      return true;
     });
     return outermost.sort(domOrder);
   }
 
-  function extractCardInfo(card) {
+  function extractCardInfo(card, quick = false) {
     const title = pickText(card, ['.job-name', '.job-title', '.job-card-left .job-name', '[class*="job-name"]'], 100);
-    const salary = pickText(card, ['.job-salary', '.salary', '.salary-desc', '[class*="job-salary"]'], 40);
+    const salary = quick ? '' : pickText(card, ['.job-salary', '.salary', '.salary-desc', '[class*="job-salary"]'], 40);
     const area = pickText(
       card,
       ['.job-area', '.job-area-wrapper', '.company-location', '[class*="job-area"]', '[class*="company-location"]'],
@@ -977,19 +1138,10 @@
       100,
     );
     const tags = [];
-    for (const selector of [
-      '.tag-list li',
-      '.job-info .tag-list li',
-      '.job-card-footer .tag-list li',
-      '.job-tags span',
-      '.job-label-list span',
-      '.job-card-body .tag-list span',
-    ]) {
-      for (const element of card.querySelectorAll(selector)) {
-        if (!isVisible(element)) continue;
-        const text = clean(element.innerText || element.textContent);
-        if (text && text.length <= 24 && !tags.includes(text)) tags.push(text);
-      }
+    for (const element of card.querySelectorAll('.tag-list li, .job-tags span, .job-label-list span, .job-card-body .tag-list span, .job-info .info-desc li, .job-tag-list li')) {
+      if (!isVisible(element)) continue;
+      const text = clean(element.innerText || element.textContent);
+      if (text && text.length <= 24 && !tags.includes(text)) tags.push(text);
     }
     const link = card.querySelector('a.job-name[href*="/job_detail/"], a[href*="/job_detail/"]') ||
       card.closest('a[href*="/job_detail/"]');
@@ -1014,6 +1166,12 @@
       jobId = link.dataset.jobid || link.dataset.jobId || '';
     }
     const rawText = clean(card.innerText || card.textContent).slice(0, 1600);
+    if (quick) {
+      const q = S.cardQualifications(title, tags, rawText);
+      return { quick:true, title, company, area, jobId, href: href.split(/[?#]/)[0], tags: q.skills,
+        experience: q.experience, education: q.education, senior: q.senior,
+        rawText: [q.education, q.experience].join(' '), alreadyContacted: /已沟通|继续沟通/.test(rawText) };
+    }
     const className = typeof card.className === 'string' ? card.className : '';
     const activeMatch = rawText.match(/刚刚活跃|今日活跃|今天活跃|本周活跃|本月活跃|本年活跃|在线|\d+\s*(?:分钟|小时|天|周|个月|月|年)前活跃/);
     return {
@@ -1037,6 +1195,11 @@
       for (const element of document.querySelectorAll(selector)) {
         if (!isVisible(element)) continue;
         if (element.closest('.job-card-wrapper, .job-card-wrap, .job-card-box, .job-list-box, .job-list')) continue;
+        if (runLocal?.quick) {
+          if (element.querySelector('.job-name, .job-detail-name, [class*="job-name"]') &&
+              element.querySelector('.btn-startchat, .op-btn-chat, .btn-chat, [class*="startchat"], button, .btn')) return element;
+          continue;
+        }
         const text = clean(element.innerText || element.textContent);
         if (text.length < 15 || text.length > 30000) continue;
         candidates.push({ element, length: text.length });
@@ -1087,6 +1250,23 @@
   function getDetailInfo() {
     const root = getDetailContainer();
     if (!root) return null;
+    if (runLocal?.quick) {
+      // 这里只核对收件人和操作按钮，不提取职位正文、地址或活跃度。
+      const title = pickText(root, ['.job-name', '.job-detail-name', '[class*="job-name"]'], 100);
+      const detailCompany = pickText(root, ['.company-name', '.company-info .name'], 100);
+      const action = findActionState(root);
+      const detailId = action.element?.dataset.jobId || action.element?.dataset.jobid || root.dataset.jobId || root.dataset.jobid || '';
+      const recruiter = [...root.querySelectorAll('.boss-info, .info-public, .boss-name, .boss-title, [class*="boss-"], [class*="recruiter"], [class*="job-publisher"]')]
+        .filter(isVisible).map(el => el.innerText || '').filter(t => t.length < 240).join(' ');
+      const names = [...root.querySelectorAll('.name, .boss-name, .info-public, .recruiter-name')]
+        .filter(el => isVisible(el) && !el.closest('.company-info, .job-sec-text, .job-description'))
+        .filter(el => /在线|活跃/.test(el.innerText) || el.closest('.boss-info, .boss-name, .recruiter-name, [class*="job-boss"]'))
+        .map(el => el.innerText.split(/\s*\n/)[0]);
+      const keys = [...new Set(names.map(S.displayContactKey).filter(Boolean))];
+      const contact = S.contactKey(recruiter) || (keys.length === 1 ? keys[0] : '');
+      return { title, detailCompany, detailId, action, contact, tags: [], alreadyContacted: action.kind === 'already',
+        signature: [title, detailId, detailCompany, contact, action.kind].join('|') };
+    }
     const text = clean(root.innerText || root.textContent);
     if (text.length < 15) return null;
 
@@ -1200,9 +1380,11 @@
       .join(' ')
       .slice(0, 300);
     const isHeadhunter = /猎头/.test(bossText) || /猎头顾问|猎头服务|猎头职位/.test(header);
+    const contact = S.contactKey(bossText) || S.contactKey(root.innerText);
     const action = findActionState(root);
     return {
       text,
+      contact,
       title,
       content,
       address,
@@ -1230,8 +1412,13 @@
     let stable = '';
     while (!stopping && Date.now() < deadline) {
       const detail = getDetailInfo();
-      const matches = matchesDetail(info, detail) && detail.text.length > 20 &&
+      const matches = matchesDetail(info, detail) && (runLocal?.quick ? detail.contact && detail.action.kind !== 'none' : detail.text.length > 20) &&
         (detail.signature !== previousSig || (info.jobId && detail.detailId === info.jobId) ||
+          (runLocal?.quick && info.company && [...getDetailContainer().querySelectorAll('.boss-info, .info-public, [class*="boss-"], .name')]
+            .some(el => {
+              const lines = (el.parentElement?.innerText || '').split('\n').filter(s => s.length < 120);
+              return lines.some(line => S.norm(line.split('·')[0]) === S.norm(info.company));
+            })) ||
           (info.company && detail.detailCompany && S.norm(info.company) === S.norm(detail.detailCompany)));
       if (matches && stable === detail.signature) return detail;
       stable = matches ? detail.signature : '';
@@ -1267,6 +1454,15 @@
     return document.scrollingElement || document.documentElement;
   }
 
+  function listExhausted() {
+    // 只有明确的结束提示且没有可翻页控件时才省略滚动重试。
+    const selectors = '.job-list-container .empty, .job-list-box .empty, .job-list-container .no-more, ' +
+      '.job-list-box .no-more, .job-list-container .no-more-text, .job-list-box .loading-wait, .job-empty, .job-list-end';
+    const end = [...document.querySelectorAll(selectors)].some(node => isVisible(node) &&
+      /^(?:暂时|已经|已)?(?:没有更多(?:职位|内容)?了?|暂无更多职位|已加载全部职位|到底了|没有找到相关职位)[~～！!。]*$/.test(S.norm(node.innerText)));
+    return end && !findNextPageButton();
+  }
+
   function findNextPageButton() {
     const candidates = [];
     const icon = document.querySelector('.ui-icon-arrow-right, [class*="page-next"] .ui-icon-arrow-right');
@@ -1287,8 +1483,10 @@
   }
 
   async function loadMore(cfg) {
-    const before = new Set(getJobCards().map((card) => S.jobKey(extractCardInfo(card))));
-    const hasNew = () => getJobCards().some((card) => !before.has(S.jobKey(extractCardInfo(card))));
+    const id = card => card.querySelector('a[href*="/job_detail/"]')?.pathname ||
+      card.dataset.jobId || card.dataset.jobid || S.jobKey(extractCardInfo(card, runLocal?.quick));
+    const before = new Set(getJobCards().map(id));
+    const hasNew = () => getJobCards().some(card => !before.has(id(card)));
 
     const scroller = findScrollContainer();
     const isDocument = scroller === document.scrollingElement || scroller === document.documentElement || scroller === document.body;
@@ -1327,6 +1525,7 @@
       await sleep(250);
     }
 
+    if (stopping || hasNew()) return !stopping;
     const nextButton = findNextPageButton();
     if (nextButton) {
       safeClick(nextButton);
@@ -1453,7 +1652,7 @@
       return { code: 'login_required', message: 'BOSS 提示需要登录，请在当前浏览器完成登录后重新运行。' };
     }
     if (LIMIT_RE.test(value)) {
-      return { code: 'platform_limit', message: 'BOSS 提示今日沟通已达上限，已停止，明天会自动继续。' };
+      return { code: 'platform_limit', message: 'BOSS 提示今日沟通已达上限，本轮已停止。' };
     }
     if (CHALLENGE_RE.test(value)) {
       const hit = value.match(CHALLENGE_RE);
@@ -1465,8 +1664,8 @@
   function detectGlobalBlock() {
     try {
       const url = getEffectiveHref();
-      if (/\/web\/passport\/|\/verify\.html|[?&]code=35\b|\/web\/user\/login/i.test(url)) {
-        return { code: 'login_required', message: 'BOSS 跳转到了登录或安全验证页，请手动处理后重新运行。' };
+      if (S.requiresVerification(url) || S.requiresVerification(getTopHref())) {
+        return { code: 'challenge', message: 'BOSS 跳转到了登录或安全验证页，请手动处理后重新运行。' };
       }
     } catch (_error) {
       // 忽略 URL 异常。
@@ -1474,14 +1673,17 @@
     const overlayBlock = findBlockInText(getOverlayState().text);
     if (overlayBlock) return overlayBlock;
     const bodyText = getSearchDocuments()
-      .map((doc) => clean(doc.body ? doc.body.innerText : ''))
+      .map((doc) => runLocal?.quick && doc.querySelector('a[href*="/job_detail/"]')
+        ? [...doc.querySelectorAll('[role="alert"],.error-page,.security-check,.verify-wrap,.login-box,.empty-state,.job-empty,.risk-tip,.captcha,.warning,.page-tip')]
+          .filter(isVisible).map(el => clean(el.innerText)).join(' ')
+        : clean(doc.body ? doc.body.innerText : ''))
       .join('\n');
     if (!bodyText) return null;
     if (/今日沟通人数已达上限|今日.{0,8}(?:沟通|投递|打招呼).{0,8}(?:上限|已达上限|已用完)|今日.{0,8}已达上限|您的IP地址存在异常行为/.test(bodyText)) {
       if (/IP地址存在异常/.test(bodyText)) {
         return { code: 'challenge', message: 'BOSS 提示当前 IP 存在异常，请检查网络或手动完成验证后再运行。' };
       }
-      return { code: 'platform_limit', message: 'BOSS 提示今日沟通已达上限，已停止，明天会自动继续。' };
+      return { code: 'platform_limit', message: 'BOSS 提示今日沟通已达上限，本轮已停止。' };
     }
     if (/账号存在风险|账户存在风险|当前操作存在风险|访问过于频繁|操作过于频繁|请完成安全验证/.test(bodyText)) {
       return { code: 'challenge', message: 'BOSS 提示账号或操作存在风险，请手动检查并完成安全验证后重新运行。' };
@@ -1629,6 +1831,20 @@
 
       const block = findBlockInText(text) || detectGlobalBlock();
       if (block) return { status: 'stop', ...block };
+      const notice = overlay.dialogs.find(item => S.parseQuotaNotice(item.text) &&
+        /^温馨提示\s*您?(今天|今日)已与\s*\d+\s*位\s*BOSS\s*沟通[,，]?\s*还剩\s*\d+\s*次沟通机会哦?[。！!]?\s*(好|好的|我知道了)$/i.test(item.text));
+      if (notice) {
+        delivery.quota = S.parseQuotaNotice(notice.text);
+        if (!delivery.quota.remaining) return {status:'stop',code:'platform_limit',message:'平台沟通机会已用完。'};
+        if (!delivery.acknowledged) {
+          const ack = findClickableByText(notice.element, {exact:['好','好的','我知道了']});
+          if (!ack || await shouldStop() || !safeClick(ack)) return {status:'stop',code:'manual_attention',message:'请核对平台余额提示。'};
+          delivery.acknowledged = true;
+          await appendLog('info', '平台提示剩余 ' + delivery.quota.remaining + ' 次，继续核对本次沟通结果。');
+        }
+        await sleep(250);
+        continue;
+      }
 
       if (findSuccessFeedback(overlay)) {
         const stay = findClickableInOverlays(overlay, { exact: ['留在此页', '留在此页面'] }, false);
@@ -1691,8 +1907,14 @@
           return { status: 'unavailable', message: 'BOSS 提示经历/学历不匹配，已跳过该职位' };
         }
         await sleep(1000);
-        if (!SOFT_WARN_RE.test(getOverlayState().text)) {
+        const remaining = getOverlayState().text;
+        if (!SOFT_WARN_RE.test(remaining)) {
           return { status: 'unavailable', message: 'BOSS 提示经历/学历不匹配，提醒已消失，跳过该职位' };
+        }
+        if (runLocal.source === 'until_limit' && runLocal.mismatchRestart !== runLocal.queueIndex &&
+            S.isExperienceNotice(text) && S.isExperienceNotice(remaining) &&
+            !detectGlobalBlock() && !await shouldStop()) {
+          return {status:'unavailable',returnToList:true,message:'BOSS 提示工作经历不匹配，跳过并返回列表'};
         }
         return {
           status: 'stop',
