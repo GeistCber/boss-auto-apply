@@ -166,6 +166,31 @@
   }
 
   chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
+    if (message?.type === 'LIST_PROBE' && _sender.id === chrome.runtime.id &&
+        _sender.url?.startsWith(chrome.runtime.getURL('popup/popup.html')) &&
+        isPrimaryJobFrame() && S.urlMatchesJobQuery(getEffectiveHref(),message.url)) {
+      const block=detectGlobalBlock();
+      if (block) {sendResponse({blocked:block.code});return false;}
+      const cards=getJobCards();
+      if (!cards.length && !explicitEmptyList()) return false;
+      const screen=S.createQuickScreen(message.cfg,message.materials);
+      const seen=new Set();
+      const report={cards:cards.length,identified:0,qualified:0,previous:0,empty:!cards.length,
+        ids:[],matchedIds:[],previousIds:[]};
+      for(const card of cards) {
+        const info=extractCardInfo(card,true);
+        if(!info.jobId||!info.company||!info.title||seen.has(info.jobId))continue;
+        seen.add(info.jobId);
+        report.identified++;
+        // 只给扩展面板返回本轮内存去重用的标识，不返回职位正文、姓名或链接。
+        const id=S.fnv1a(S.jobKey(info));
+        report.ids.push(id);
+        if(message.seen[S.jobKey(info)]){report.previous++;report.previousIds.push(id);}
+        if(!screen(info,message.seen,message.keyword).reject){report.qualified++;report.matchedIds.push(id);}
+      }
+      sendResponse(report);
+      return false;
+    }
     if (message && message.type === 'STOP_REQUESTED') {
       stopping = true;
       sendResponse({ ok: true });
@@ -225,9 +250,17 @@
     if (!run.active) return;
     const target = run.queue[run.queueIndex];
     if (!target || !S.urlMatchesJobQuery(effectiveHref, target.url)) return;
-    const claim = await chrome.runtime.sendMessage({ type: 'CLAIM_QUERY', runId: run.runId, index: run.queueIndex });
+    const claim = await chrome.runtime.sendMessage({ type: 'CLAIM_QUERY', build:S.BUILD, runId: run.runId, index: run.queueIndex });
     if (!claim?.ok) return;
     run = claim.run;
+    if (!S.BUILD || run.workerBuild!==S.BUILD || chrome.runtime.getManifest().version!==S.BUILD) {
+      activeRunId=run.runId;
+      runLocal=run;
+      await finishRun('version_mismatch','后台仍运行旧版，请在扩展管理页重新加载后再启动。');
+      activeRunId=null;
+      runLocal=null;
+      return;
+    }
     if (run.stopRequested) {
       activeRunId = run.runId;
       runLocal = run;
@@ -303,21 +336,23 @@
 
   // 心跳与计数共用一个写入队列，避免迟到的心跳覆盖日志或投递计数。
   let writes = Promise.resolve();
-  function patchRun(mutator) {
-    const next = writes.then(() => updateRun(mutator));
+  function patchRun(mutator, withHistory=false) {
+    const next = writes.then(() => updateRun(mutator,withHistory));
     writes = next.catch(() => {});
     return next;
   }
 
-  async function updateRun(mutator) {
-    const stored = await chrome.storage.local.get(K.runState);
+  async function updateRun(mutator,withHistory) {
+    const stored = await chrome.storage.local.get(withHistory?[K.runState,K.history]:K.runState);
     const run = S.normalizeRunState(stored[K.runState]);
     if (!activeRunId || !run.active || run.runId !== activeRunId ||
         run.queryOwner?.documentId !== runLocal?.queryOwner?.documentId) return null;
-    mutator(run);
+    const history=withHistory?S.normalizeHistory(stored[K.history]):null;
+    mutator(run,history);
     run.heartbeatAt = Date.now();
     if (run.logs.length > S.MAX_LOGS) run.logs.splice(0, run.logs.length - S.MAX_LOGS);
     const changes = { [K.runState]: run };
+    if (history) changes[K.history]=S.pruneHistory(history,Date.now());
     if (!run.active && !run.dryRun && run.reason === 'platform_limit') {
       changes[K.platformLimitDay] = S.todayKey(new Date(run.finishedAt));
     }
@@ -334,7 +369,7 @@
   }
 
   async function finishRun(code, message) {
-    const result = await patchRun((run) => {
+    const result = await patchRun((run,history) => {
       run.active = false;
       run.stopRequested = false;
       run.navigating = false;
@@ -342,9 +377,10 @@
       run.reason = code;
       run.message = message;
       run.current = message;
+      if (code==='unconfirmed') S.reserveTimeout(run, history, S.todayKey(new Date(run.finishedAt)));
       const level = ['stopped', 'search_exhausted', 'dry_run_done'].includes(code) ? 'success' : 'warn';
       run.logs.push(S.makeLog(level, message));
-    });
+    },code==='unconfirmed');
     stopping = true;
     return result;
   }
@@ -352,7 +388,9 @@
   async function shouldStop() {
     if (stopping) return true;
     const run = await getRun();
-    if (!run.active || run.runId !== activeRunId || run.stopRequested) {
+    if (!run.active || run.runId !== activeRunId || run.stopRequested ||
+        run.tabId!==runLocal?.tabId || run.queueIndex!==runLocal?.queueIndex ||
+        run.queryOwner?.documentId!==runLocal?.queryOwner?.documentId) {
       stopping = true;
       return true;
     }
@@ -402,6 +440,8 @@
     const storedConfig = await chrome.storage.local.get(K.config);
     const cfg = S.normalizeConfig(initialRun.configSnapshot || storedConfig[K.config]);
     cfg.roleBook.materials = initialRun.materials || [];
+    const screenCard=initialRun.quick ? S.createQuickScreen(cfg,initialRun.materials) : null;
+    const previewed=new Set((initialRun.candidates||[]).map(row=>row.jobId).filter(Boolean));
     const target = initialRun.queue[initialRun.queueIndex];
     const restricted = initialRun.source === 'list';
     const allowed = restricted ? initialRun.pool?.filter(row =>
@@ -434,6 +474,10 @@
     }
 
     let consecutiveFailures = 0;
+    let listReady = false;
+    let blankSince = 0;
+    let emptySince = 0;
+    const listWait = Math.max(10000, Math.min(30000, cfg.delays.pageSeconds * 4000));
     let missingPanels = 0;
     let scrollMisses = 0;
     const cardCache = new WeakMap();
@@ -451,7 +495,7 @@
         return;
       }
       const today = S.todayKey(new Date());
-      if (currentRun.source === 'until_limit' && today !== S.todayKey(new Date(currentRun.startedAt))) {
+      if (!currentRun.dryRun && today !== S.todayKey(new Date(currentRun.startedAt))) {
         await finishRun('day_ended', '已跨过本地午夜，停止本轮投递，未自动使用次日名额。');
         return;
       }
@@ -486,6 +530,38 @@
       }
       const cards = getJobCards();
       const single = currentRun.single;
+      // 空壳页、占位卡和明确的零结果不是同一种状态。仅对已确认加载的列表翻页。
+      if (!listReady) {
+        const usable = cards.some(card => {
+          const info = extractCardInfo(card, currentRun.quick);
+          return !!(info.title && info.jobId && info.company);
+        });
+        const now = Date.now();
+        const empty = !cards.length && explicitEmptyList();
+        if (!empty) emptySince=0;
+        else if (!emptySince) emptySince=now;
+        if (usable) listReady = true;
+        else if (empty && now-emptySince >= 1100) {
+          if (single) {
+            await finishRun('single_missing','平台明确显示没有相关职位。');
+            return;
+          }
+          await appendLog('info','平台确认本组暂无职位：'+target.label);
+        } else {
+          if (!blankSince) {
+            blankSince = Date.now();
+            await patchRun(run => { run.current = '等待职位列表：' + target.label; });
+          }
+          if (Date.now() - blankSince >= listWait) {
+            const links = document.querySelectorAll('a[href*="/job_detail/"]').length;
+            await finishRun('list_unavailable', '「' + target.label + '」未读到可核实的职位列表，已暂停。' +
+              '卡片 ' + cards.length + '，职位链接 ' + links + '。请检查工作页加载、登录或验证状态，恢复后从本组继续。');
+            return;
+          }
+          await sleep(350);
+          continue;
+        }
+      }
       if (currentRun.source === 'single' && (!single?.jobId || single.url !== target.url)) {
         await finishRun('single_invalid', '单岗目标缺失，已停止。');
         return;
@@ -506,11 +582,8 @@
         if (!key || processedKeys.has(key)) continue;
         processedKeys.add(key);
         if (currentRun.quick) {
-          const reason = S.quickReject(info, cfg, history.seen, target.keyword);
-          const evaluation = reason ? null : S.evaluateJob(info, cfg);
-          const greeting = evaluation?.pass ? S.quickGreeting(info, cfg.greeting.includeClosing, Infinity, cfg.roleBook) : null;
-          const reject = reason || evaluation?.reasons[0] || (!info.jobId || !info.company ? '无法核对职位或公司' :
-            !greeting ? '卡片未匹配交流词' : '');
+          const {reject,evaluation,greeting}=currentRun.dryRun && previewed.has(info.jobId)
+            ? {reject:'本轮其他搜索已列入候选'} : screenCard(info,history.seen,target.keyword);
           if (reject || currentRun.dryRun) {
             batch.push({ info, key, reject, greeting });
             continue;
@@ -597,8 +670,8 @@
         await sleep(300);
         continue;
       }
-      const listDone = (restricted && allowed.every(row => processedKeys.has(S.jobKey(row)))) ||
-        (currentRun.source === 'until_limit' && listExhausted());
+      const listDone = !listReady || (restricted && allowed.every(row => processedKeys.has(S.jobKey(row)))) ||
+        listExhausted();
       const grown = !listDone && await loadMore(cfg);
       if (grown) {
         scrollMisses = 0;
@@ -720,12 +793,11 @@
     const now = Date.now();
     const today = S.todayKey(new Date(now));
     const resume = evaluation.profile && evaluation.profile.resumeName ? evaluation.profile.resumeName : '';
-    await patchRun((run) => {
+    // 成功数、投递历史与去重标记一次写入，避免重载时只有计数没有记录。
+    await patchRun((run,history) => {
       run.counts.applied += 1;
       run.logs.push(S.makeLog('success', `沟通成功：${formatJob(job)}｜${resumeStatus}｜${greeting?.label || '话术'}：${greetingStatus}`));
       run.current = `已建立沟通：${job.title || '职位'}`;
-    });
-    await mutateHistory((history) => {
       S.incrementDaily(history, today, 'applied');
       if (delivery.quota) S.reconcileQuota(history.daily[today], delivery.quota);
       S.addRecord(history, {
@@ -743,6 +815,7 @@
         url: job.href || '',
         resumeName: delivery.resume || '',
         configuredResume: resume,
+        contact: job.contact || '',
         resumeStatus,
         greetingLabel: greeting?.label || '',
         material: greeting?.material,
@@ -751,7 +824,7 @@
         ...(runLocal.autoFollow && job.contact && greeting && job.jobId ? {
           follow: {
             contact: job.contact,
-            newest: runLocal.configSnapshot.filters.resume.useNewest,
+            initialOnly: true,
             state: 'queued',
             note: '等待核对目标会话',
             greetingClaimed: delivery.filled,
@@ -763,7 +836,7 @@
         message: message || '',
       });
       S.markSeen(history, key, 'applied', now, job);
-    });
+    },true);
   }
 
   async function recordUnavailable(job, key, reason) {
@@ -928,7 +1001,7 @@
     }
     if (entry.field) delivery.greeting = entry.greeting;
     if (runLocal.autoFollow && (!job.jobId || !job.company || !job.contact || !delivery.greeting)) {
-      await recordSkipped(job, key, '自动跟进需要可核对的职位、公司、招聘方和交流词');
+      await recordSkipped(job, key, '发送首条话术需要可核对的职位、公司、招聘方和交流词');
       return { applied: false };
     }
     if (runLocal.single) {
@@ -960,7 +1033,7 @@
     const ready = () => {
       const fresh = getDetailInfo();
       return !stopping && (!runLocal.goal || runLocal.counts.applied < runLocal.goal) &&
-        (runLocal.source !== 'until_limit' || S.todayKey(new Date()) === S.todayKey(new Date(runLocal.startedAt))) &&
+        S.todayKey(new Date()) === S.todayKey(new Date(runLocal.startedAt)) &&
         (runLocal.source !== 'list' || (!runLocal.completedIds.includes(job.jobId) && runLocal.pool?.some(row => S.poolMatches(row, job)))) &&
         S.urlMatchesJobQuery(getEffectiveHref(), target.url) &&
         matchesDetail(info, fresh) && fresh.content === detail.content && fresh.address === detail.address &&
@@ -969,6 +1042,7 @@
         fresh.action.kind === 'immediate' && fresh.action.element === action.element &&
         !detectGlobalBlock() && !findUnknownBlockingDialog(getOverlayState()) && !findSuccessFeedback(getOverlayState());
     };
+    if (S.todayKey(new Date()) !== S.todayKey(new Date(runLocal.startedAt))) return stop('已跨日，不使用次日名额。','day_ended');
     if (await shouldStop()) return stop('已停止任务。', 'stopped');
     if (!ready()) return stop('职位详情或页面状态变化，未点击沟通。');
     if (entry.field && !await fillGreeting(entry)) return stop('话术回读不一致，未点击沟通。');
@@ -1464,6 +1538,13 @@
       node = node.parentElement;
     }
     return document.scrollingElement || document.documentElement;
+  }
+
+  function explicitEmptyList() {
+    if (document.querySelector('a[href*="/job_detail/"]') || hasRunnableChildFrame() ||
+        [...document.querySelectorAll('.job-list-box [aria-busy=true],.job-list-loading,.job-list-skeleton')].some(isVisible)) return false;
+    return listExhausted() || [...document.querySelectorAll('.job-empty,.job-list-box .empty,.job-list-container .empty,.empty-state')].some(n =>
+      isVisible(n) && /^(暂无相关职位|没有相关职位|未找到相关职位|没有找到匹配的职位)[~～！!。]*$/.test(S.norm(n.innerText)));
   }
 
   function listExhausted() {
@@ -2035,10 +2116,25 @@
       await sleep(200);
     }
 
-    const current = getDetailInfo();
-    if (matchesDetail(job, current) && current.action.kind === 'already') {
-      return { status: 'applied', message: '按钮已变为“继续沟通”，沟通已建立' };
-    }
+    // 首次反馈超时后只观察同一岗位，绝不再次点击沟通或确认提交。
+    const extraUntil = Math.min(hardDeadline, Date.now()+4500);
+    await patchRun(run=>{run.current='等待沟通回执，未重复点击：'+job.title;});
+    do {
+      if (await shouldStop()) return {status:'stop',code:'stopped',message:'已停止，原岗位保留待核实标记。'};
+      const overlay=getOverlayState();
+      const block=findBlockInText(overlay.text)||detectGlobalBlock();
+      if(block) return {status:'stop',...block};
+      const current=getDetailInfo();
+      if(!matchesDetail(job,current) || current.contact!==job.contact) break;
+      if(findSuccessFeedback(overlay)){
+        const stay=findClickableInOverlays(overlay,{exact:['留在此页','留在此页面']},false);
+        if(stay) {safeClick(stay);await sleep(350);}
+        return {status:'applied',stopAfter:!stay||isVisible(stay),message:'已核实延迟到达的沟通回执'};
+      }
+      if(findUnknownBlockingDialog(overlay)) break;
+      if(current.action.kind==='already')return {status:'applied',message:'按钮已变为“继续沟通”，沟通已建立'};
+      await sleep(300);
+    } while(Date.now()<extraUntil);
     if (sawRemind) {
       return { status: 'failed', message: '已确认开聊提醒，但未观察到沟通建立，请检查 BOSS 消息列表。' };
     }

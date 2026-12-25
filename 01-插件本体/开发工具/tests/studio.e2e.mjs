@@ -100,6 +100,18 @@ export async function studioTest({panel,context,ROOT,ARTIFACTS,waitForRunFinish,
   await form.addScriptTag({content:fs.readFileSync(path.join(ROOT,'../studio/form.js'),'utf8')});
   assert.equal((await form.evaluate(()=>RecruitmentForm(null))).fields.length,0);
   await form.evaluate(()=>document.querySelector('[type=password]').remove());
+  const changedField = await form.evaluate(()=>{
+    const spec=RecruitmentForm(null);
+    const [box,file]=[document.querySelector('textarea'),document.querySelector('[type=file]')];
+    box.addEventListener('input',()=>file.setAttribute('aria-label','证件照'),{once:true});
+    const response=RecruitmentForm({spec,entries:[
+      {index:0,kind:'text',text:'模拟介绍'},
+      {index:1,kind:'image',name:'demo.png',type:'image/png',data:'data:image/png;base64,YQ=='}
+    ]});
+    box.value='';file.removeAttribute('aria-label');
+    return [!!response.error,file.files.length];
+  });
+  assert.deepEqual(changedField,[true,0],'填入中字段发生变化，不上传后续文件');
   const id=await page.evaluate(async()=> (await chrome.tabs.query({url:'https://jobs.example.test/*'}))[0].id);
   await page.exposeFunction('testDocument', async request=>form.evaluate(arg=>RecruitmentForm(arg),request));
   await page.goto(page.url().split('#')[0]+'?tab='+id);

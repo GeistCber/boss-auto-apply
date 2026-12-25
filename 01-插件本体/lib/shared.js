@@ -474,7 +474,10 @@
   }
 
   function evaluateJob(jobInput, config) {
-    const cfg = normalizeConfig(config);
+    return evaluatePrepared(jobInput,normalizeConfig(config));
+  }
+
+  function evaluatePrepared(jobInput,cfg) {
     const job = isObject(jobInput) ? jobInput : {};
     const reasons = [];
     const tags = Array.isArray(job.tags) ? job.tags.map(cleanText).filter(Boolean) : [];
@@ -550,6 +553,7 @@
       matchedTags: tagsRes.hits,
       matchedContent: contentRes.hits,
       resumeMatched: resumePick.matched,
+      greeting: candidate,
     };
   }
 
@@ -557,23 +561,23 @@
   function cardQualifications(title, labels, cardText = '') {
     const tags = [...new Set(labels.map(cleanText).filter(Boolean))];
     const text = [title, ...tags, cardText].join(' ').normalize('NFKC');
-    const range = text.match(/(?:^|[^\d])((\d{1,2})\s*年?\s*[-~—–至到]\s*(\d{1,2})\s*年)/);
+    const range = text.match(/(?:^|[^\d])(([0-9]{1,2}|[一二两三四五六七八九十])\s*年?\s*[-~—–至到]\s*([0-9]{1,2}|[一二两三四五六七八九十])\s*年)/);
     const year = text.match(/(?:^|[^\d])((\d{1,2}|[一二两三四五六七八九十])\s*年\s*(?:及?以上|及?以下|以内|起步|起|\+|经验)?)/);
     const label = text.match(/在校生|实习生?|校招|应届(?:毕业)?生?|经验不限|不限经验|无经验要求|[0-9]+天\s*\/\s*周/);
     const degreePattern = /博士|硕士|研究生|本科|大专|专科|中专|高中|初中|学历不限|不限学历/;
     const education = (tags.join(' ').match(degreePattern) || text.match(degreePattern))?.[0];
     const experience = cleanText(range?.[1] || year?.[1] || label?.[0] || '');
-    const number = year?.[2]?.replace('两', '二');
-    const minimum = range ? Number(range[2]) : /以下|以内/.test(experience) ? 0 :
+    const number = (range?.[2] || year?.[2] || '').replace('两', '二');
+    const minimum = !range && /以下|以内/.test(experience) ? 0 :
       Number(number) || '零一二三四五六七八九十'.indexOf(number);
     const skills = tags.filter(t => !/年|学历|博士|硕士|本科|大专|中专|高中|初中|研究生|专科|经验不限|实习|校招|应届|天\/周|个月|双休|五险|公积金|补贴|团建|节日福利|包吃|包住/.test(t));
     return { experience, education: education === '专科' ? '大专' : education === '不限学历' ? '学历不限' : education || '', skills, senior: minimum >= 3 };
   }
 
-  function quickReject(info, cfg, seen, keyword) {
+  function quickReject(info, cfg, seen, keyword, prepared = false) {
     if (!cfg.degrees.includes(info.education)) return '学历不符或未注明（' + (info.education || '未知') + '）';
     if (info.senior) return '要求 ' + info.experience;
-    return getPrefilterReject(info, cfg, seen) || unrelatedSearchHit(info, keyword);
+    return (prepared ? prefilterPrepared : getPrefilterReject)(info, cfg, seen) || unrelatedSearchHit(info, keyword);
   }
 
   // 用试筛快照锁定本轮可联系的职位。旧版未保存 ID 时，只接受逐行补齐的职位链接。
@@ -615,7 +619,32 @@
   }
 
   function getPrefilterReject(jobInput, config, seen) {
-    const cfg = normalizeConfig(config);
+    return prefilterPrepared(jobInput,normalizeConfig(config),seen);
+  }
+
+  function sameSelection(a,b) {
+    const key = input => {
+      const {roleBook,degrees,greeting,filters,search}=quickConfig(input);
+      return JSON.stringify({roleBook,degrees,greeting,filters,search});
+    };
+    return key(a)===key(b);
+  }
+
+  // 整组搜索只规范化一次，岗位评分和话术选择共用同一次结果。
+  function createQuickScreen(input, materials=[]) {
+    const cfg=quickConfig(input);
+    cfg.roleBook.materials=materials;
+    return (info,seen,keyword)=>{
+      const reason=quickReject(info,cfg,seen,keyword,true);
+      if(reason)return {reject:reason};
+      if(!info.jobId || !info.company || !info.title)return {reject:'无法核对职位或公司'};
+      const evaluation=evaluatePrepared({...info,quick:true},cfg);
+      const greeting=evaluation.greeting;
+      return {evaluation,greeting,reject:evaluation.reasons[0] || (!greeting?'卡片未匹配交流词或资料冲突':'')};
+    };
+  }
+
+  function prefilterPrepared(jobInput,cfg,seen) {
     const job = isObject(jobInput) ? jobInput : {};
     if (job.alreadyContacted) return '已沟通 / 继续沟通';
     const key = jobKey(job);
@@ -694,12 +723,26 @@
     return (Number(daily.applied) || 0) + (Number(daily.quotaOffset) || 0) + (daily.reservations?.length || 0);
   }
 
+  // 旧版任务可能在保存预留前中断。显示时只补算，不回写原记录。
+  function displayedDay(history, run, today) {
+    const daily = { ...(history.daily[today] || freshDaily()) };
+    reserveTimeout(run, {daily:{[today]:daily}, seen:history.seen}, today);
+    return daily;
+  }
+
   // 平台已明确返回上限时，不用本地成功数推断还可投几份。
   function platformBlocked(day, run, now = new Date()) {
     const today = todayKey(now);
     if (day === today) return true;
     return Boolean(run && !run.active && !run.dryRun && run.reason === 'platform_limit' &&
       run.finishedAt > 0 && todayKey(new Date(run.finishedAt)) === today);
+  }
+
+  function interruptedNavigation(run) {
+    return run?.reason === 'heartbeat_timeout' && !run.active && !run.dryRun &&
+      run.source === 'until_limit' && run.queueIndex > 0 && !!run.queue?.[run.queueIndex] &&
+      run.queryOwner?.index === run.queueIndex-1 &&
+      run.logs?.at(-2)?.text?.includes('切换搜索「'+run.queue[run.queueIndex].label+'」');
   }
 
   function reconcileQuota(daily, notice) {
@@ -709,7 +752,7 @@
 
   // 沟通点击后超时，只预留名额。目标始终由 seen 去重，绝不当作成功记录。
   function reserveTimeout(run, history, today) {
-    if (run?.active || run?.dryRun || run?.source !== 'until_limit' || run?.reason !== 'unconfirmed' ||
+    if (run?.active || run?.dryRun || run?.reason !== 'unconfirmed' ||
         !run.message?.startsWith('点击“立即沟通”后未收到 BOSS 的成功反馈，可能页面较慢或按钮未生效') ||
         todayKey(new Date(run.finishedAt)) !== today) return false;
     const pending = Object.entries(history.seen).filter(([,v]) => v.status === 'pending' &&
@@ -735,7 +778,9 @@
   }
 
   function followActive(record) {
-    return ['queued', 'checking', 'waiting'].includes(record?.follow?.state);
+    return !record?.verifiedAt && record?.follow?.initialOnly === true &&
+      record.at <= Date.now() && Date.now() - record.at < 600000 &&
+      ['queued', 'checking'].includes(record.follow.state);
   }
 
   function unverifiedRows(history, run) {
@@ -770,7 +815,6 @@
 
   function followPriority(record) {
     const f = record.follow;
-    if (f.state === 'waiting') return 3;
     if (f.greetingClaimed) return 1;
     return f.misses > 1 ? 2 : 0;
   }
@@ -778,25 +822,16 @@
   // 聊天页仅提供当前可见状态。发送意图在后台生成，并在点击前写入本机记录。
   function followDecision(record, view) {
     const f = record.follow;
-    if (!followActive(record)) return { state: f?.state || 'off', note: f?.note || '' };
-    if (view.refused) return { state: 'stopped', note: '对方表示不需要或不合适，已停止' };
-    if (view.hasResume || record.resumeName) {
-      if (view.match || f.greetingClaimed) return { state: 'done', note: '已有简历发送记录，不再发送' };
-    }
-    if (!view.match) {
-      if (f.greetingClaimed) return { state: 'review', note: '话术已尝试提交，未核对到相同文字，不自动重试' };
-      if (view.draft) return { state: 'review', note: '聊天框已有草稿，未覆盖' };
-      if (!view.firstContact) return { state: 'review', note: '无法确定是首次沟通，未补发' };
-      if (!view.canWrite) return { state: 'queued', note: '等待目标会话输入框可用' };
-      return { action: 'greeting', state: 'checking', note: '核对通过，正在补发交流词' };
-    }
-    if (f.resumeClaimed) return { state: 'review', note: '简历已尝试提交，请核对附件回执，不自动重试' };
-    if (!view.receipt) return { state: 'checking', note: '已找到相同交流词，等待送达回执' };
-    if (!view.reply) return { state: 'waiting', note: '话术已送达，等待招聘方文字回复' };
-    if (!view.available) return { state: 'waiting', note: '已检测到回复，等待发简历按钮开放' };
-    if (!record.configuredResume && !f.newest) return { state: 'review', note: '未指定简历或第一份简历选项，未发送' };
-    if (view.draft) return { state: 'review', note: '聊天框已有草稿，请先核对会话' };
-    return { action: 'resume', state: 'checking', note: '招聘方已回复，正在核对简历' };
+    if (!f || f.state === 'stopped') return {state:f?.state || 'off',note:f?.note || ''};
+    if (record.verifiedAt || (view.match && view.receipt)) return {state:'done',note:'首条话术已送达，后续请用手机沟通'};
+    if (!followActive(record)) return {state:f.state,note:f.note || ''};
+    if (view.refused || view.reply) return {state:'stopped',note:'对方已有回复，交由本人处理'};
+    if (view.hasResume || f.resumeClaimed || record.resumeName)
+      return {state:'review',note:'已有简历操作，未追加消息'};
+    if (view.match || f.greetingClaimed) return {state:'review',note:'话术已存在或已尝试发送，不重复发送'};
+    if (view.draft || !view.firstContact || !view.canWrite)
+      return {state:'review',note:'无法确认首次招呼或输入框不可用，未补发'};
+    return {action:'greeting',state:'checking',note:'正在发送岗位固定话术'};
   }
 
   function normalizeHistory(input) {
@@ -870,8 +905,11 @@
     for (const [key, data] of Object.entries(history.seen)) {
       if (!data || (data.at && at - data.at > SEEN_TTL_MS)) delete history.seen[key];
     }
-    const seenEntries = Object.entries(history.seen).sort((a, b) => ((a[1] && a[1].at) || 0) - ((b[1] && b[1].at) || 0));
-    for (const [key] of seenEntries.slice(0, Math.max(0, seenEntries.length - MAX_SEEN))) delete history.seen[key];
+    const seenEntries = Object.entries(history.seen);
+    if (seenEntries.length > MAX_SEEN) {
+      seenEntries.sort((a,b)=>a[1].at-b[1].at);
+      for (const [key] of seenEntries.slice(0,seenEntries.length-MAX_SEEN)) delete history.seen[key];
+    }
     if (history.records.length > MAX_RECORDS) history.records.splice(0, history.records.length - MAX_RECORDS);
     return history;
   }
@@ -983,6 +1021,8 @@
 
   return {
     STORAGE_KEYS,
+    BUILD: '2.1.3',
+    interruptedNavigation,
     MAX_LOGS,
     MAX_RECORDS,
     MAX_SEEN,
@@ -995,6 +1035,8 @@
     cardQualifications,
     quickConfig,
     quickReject,
+    sameSelection,
+    createQuickScreen,
     candidatePool,
     poolMatches,
     quickGreeting,
@@ -1029,6 +1071,7 @@
     nextOccurrence,
     freshDaily,
     quotaUsed,
+    displayedDay,
     platformBlocked,
     reserveTimeout,
     parseQuotaNotice,

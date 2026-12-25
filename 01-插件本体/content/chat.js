@@ -1,4 +1,4 @@
-// 仅在扩展指定的消息页执行跟进。聊天文字在当前文档内比较，不写入记录。
+// 只核对首次招呼和固定话术回执，不监听后续对话。
 (() => {
   'use strict';
   const S = globalThis.BossShared;
@@ -126,13 +126,10 @@
     const hasResume = own.some(row => row.querySelector('.resume-card, .resume-wrap, [class*="resume-file"], [class*="resume-card"]') ||
       (!row.querySelector('.text-content') && /已发送附件简历|已发送简历|附件简历|简历.{0,50}\.(?:pdf|docx?)/i.test(row.innerText)));
     const first = own[0];
-    const afterStart = first ? rows.slice(rows.indexOf(first) + 1) : [];
-    // 只接收对方实际发出的文本。过滤自动通知、打招呼卡片、状态和明确拒绝。
-    const replies = afterStart.filter(row => row.matches('.item-friend') &&
-      !row.matches('.system, .message-system, .auto-reply') && !row.querySelector('[class*="message-card"], .auto-reply') &&
-      !/自动回复|系统消息|智能助手代发/.test(row.innerText))
-      .flatMap(row => all(row, '.text-content').map(el => compact(el.innerText))).filter(Boolean);
-    const refused = replies.some(text => /不合适|不匹配|暂不考虑|不太符合|不符合|已招满|停止招聘|暂停招聘|不再招聘|不需要|不必|不用发|无需|不感兴趣|婉拒|不要再|请勿|不要发|别发|谢绝|不方便|不接受/.test(text));
+    // 仅在首条话术处理时判断是否已有对方消息，不提取回复正文。
+    const reply = rows.some(row => row.matches('.item-friend') &&
+      !row.matches('.system, .message-system') &&
+      (row.querySelector('.text-content') || !row.querySelector('[class*="message-card"]')));
     const editor = all(document, '#chat-input').find(n => n.getBoundingClientRect().left >= bounds.left);
     const draft = Boolean(editor && (compact(editor.value ?? editor.innerText) || editor.querySelector('img,video')));
     const firstText = first?.querySelector('.text-content')?.innerText;
@@ -144,25 +141,9 @@
       /送达|已读/.test(first.querySelector('.message-status')?.innerText || '');
     const view = { match: Boolean(match), receipt, blocked, available: Boolean(resume) && !blocked,
       initialKey: firstContact ? S.fnv1a(compact(firstText)) : '',
-      reply: replies.length > 0, refused, hasResume, draft, firstContact,
+      reply, hasResume, draft, firstContact,
       canWrite: Boolean(editor && (editor.isContentEditable || editor.tagName === 'TEXTAREA') && !disabled(editor)) };
-    return { view, editor, resume, list };
-  }
-
-  let watching;
-  let timer;
-  const observer = new MutationObserver(() => {
-    clearTimeout(timer);
-    timer = setTimeout(() => {
-      if (chrome.runtime?.id) chrome.runtime.sendMessage({ type: 'FOLLOW_WAKE' }).catch(() => {});
-    }, 1500);
-  });
-
-  function watch(list) {
-    if (watching === list) return;
-    observer.disconnect();
-    watching = list;
-    observer.observe(list, { childList: true, subtree: true, characterData: true });
+    return { view, editor, list };
   }
 
   async function find(task) {
@@ -211,10 +192,6 @@
       }
       if (stopped.has(task.at)) return halt('已停止');
       if (task.audit && (!await backgroundOnly() || !visible(rows[0]) || !isTarget(rows[0],task))) return halt('目标状态变化，已停止');
-      // 批量轮询切换会话产生的 DOM 变化不是新回复。
-      observer.disconnect();
-      watching = null;
-      clearTimeout(timer);
       rows[0].click();
     }
     if (searched) selectedSearch = task.key + ':' + task.at;
@@ -225,7 +202,6 @@
         await sleep(250);
         const stable = inspect(task);
         if (!stable || stable.list !== snapshot.list) continue;
-        watch(stable.list);
         return { client, view: stable.view };
       }
       await sleep(250);
@@ -240,7 +216,7 @@
     const current = inspect(task);
     const uniqueRows = matchingRows(task).length;
     const confirmedSearch = task.audit && selectedSearch === task.key + ':' + task.at && uniqueRows === 0;
-    if (!current || current.view.refused || (!confirmedSearch && uniqueRows !== 1)) {
+    if (!current || current.view.reply || (!confirmedSearch && uniqueRows !== 1)) {
       throw new Error('会话或回复状态发生变化，请核对');
     }
     return current;
@@ -248,13 +224,13 @@
 
   async function submitGreeting(task) {
     const checkTab = async () => {
-      if (task.audit && !(await chrome.runtime.sendMessage({type:'AUDIT_INACTIVE'}))) {
+      if (!(await chrome.runtime.sendMessage({type:'AUDIT_INACTIVE'}))) {
         throw new Error('消息页已不在后台，已停止');
       }
     };
     await checkTab();
     const { editor, view } = guard(task);
-    if (view.match || !view.canWrite || view.draft || !view.firstContact || (task.audit && (view.reply || view.hasResume))) throw new Error('已有消息或草稿，未补发');
+    if (view.match || !view.canWrite || view.draft || !view.firstContact || view.reply || view.hasResume) throw new Error('已有消息或草稿，未补发');
     const value = task.greetingText.replace(/\r?\n/g, ' ');
     if (editor.maxLength >= 0 && editor.maxLength < value.length) throw new Error('消息长度超过限制');
     editor.focus();
@@ -268,7 +244,7 @@
       await checkTab();
       const next = guard(task);
       if (next.view.match) return;
-      if (next.editor !== editor || !next.view.firstContact || (task.audit && (next.view.reply || next.view.hasResume)) ||
+      if (next.editor !== editor || !next.view.firstContact || next.view.reply || next.view.hasResume ||
           (editor.value ?? editor.innerText) !== value) break;
       const buttons = all(document, 'button, [role="button"], .btn-send').filter(el =>
         exact(el, '发送') && !disabled(el) && el.getBoundingClientRect().left >= next.list.getBoundingClientRect().left &&
@@ -282,77 +258,21 @@
     throw new Error('输入框回读或发送按钮核对未通过，请检查草稿');
   }
 
-  function resumeGuard(task, allowModal) {
-    const snapshot = guard(task, allowModal);
-    const v = snapshot.view;
-    if (!v.match || !v.receipt || !v.reply || v.hasResume || v.draft || (!allowModal && !v.available)) {
-      throw new Error('未通过回复、附件或会话检查');
-    }
-    return snapshot;
-  }
-
-  async function submitResume(task) {
-    const { resume } = resumeGuard(task, false);
-    if (!task.configuredResume && !task.newest) throw new Error('未设置简历规则');
-    resume.click();
-    const end = Date.now() + 4000;
-    let dialog;
-    do {
-      await sleep(250);
-      if (inspect(task)?.view.hasResume) return '';
-      const dialogs = all(document, dialogSelector);
-      const roots = dialogs.filter(n => !dialogs.some(other => other !== n && n.contains(other)));
-      if (roots.length === 1 && /发送简历|选择简历|发送附件简历|附件简历|选择要发送的简历/.test(roots[0].innerText)) {
-        dialog = roots[0];
-        break;
-      }
-      if (roots.length) throw new Error('未识别的弹窗，未继续确认');
-    } while (Date.now() < end);
-    if (!dialog) throw new Error('未识别到简历弹窗或附件回执，请检查会话');
-    await sleep(200);
-    const options = all(dialog, 'label, [role="radio"], .resume-item, .resume-card, .resume-list li, .resume-option')
-      .filter(el => !disabled(el) && compact(el.innerText) && !el.querySelector('button'));
-    const rows = options.filter(el => !options.some(other => other !== el && el.contains(other)));
-    const name = S.norm(task.configuredResume);
-    const candidates = name ? rows.filter(row => [row, ...all(row, 'span, strong, .name, .resume-name')]
-      .some(el => S.norm(el.innerText) === name)) : rows.slice(0, 1);
-    if (candidates.length !== 1) throw new Error('简历未找到或有同名选项，未确认发送');
-    const option = candidates[0];
-    const selected = () => option.matches('.active, .selected, .checked, [aria-checked="true"]') ||
-      Boolean(option.querySelector('input:checked, [aria-checked="true"], .selected, .checked'));
-    const chosen = S.cleanText(option.innerText).slice(0, 120);
-    if (!selected()) {
-      resumeGuard(task, true);
-      option.click();
-      await sleep(300);
-      if (inspect(task)?.view.hasResume) return chosen;
-    }
-    resumeGuard(task, true);
-    const confirm = all(dialog, 'button, [role="button"], .btn, .btn-primary').filter(node =>
-      !disabled(node) && /^(发送|确定|确认|发送简历|确认发送|发送附件简历)$/.test(compact(node.innerText)));
-    if (!visible(option) || S.cleanText(option.innerText).slice(0, 120) !== chosen ||
-        !selected() || confirm.length !== 1) throw new Error('未能唯一核对选中的简历和确认按钮');
-    confirm[0].click();
-    return chosen;
-  }
-
   async function submit(task) {
     const id = task.at + ':' + task.key + ':' + task.action;
     if (attempts.has(id)) return { error: '此动作已提交，不重复发送' };
     attempts.add(id);
-    let resumeName = '';
+    if (task.action !== 'greeting') return {error:'只允许发送首次岗位话术'};
     try {
-      if (task.action === 'greeting') await submitGreeting(task);
-      else if (task.action === 'resume') resumeName = await submitResume(task);
-      else return { error: '不支持的操作' };
-      const end = Date.now() + (task.action === 'greeting' ? 2800 : 6500);
+      await submitGreeting(task);
+      const end = Date.now() + 2800;
       do {
         await sleep(300);
         const view = inspect(task)?.view;
         if (!view || stopped.has(task.at)) break;
-        if (task.action === 'greeting' ? view.match && view.receipt : view.hasResume) return { view, resumeName };
+        if (view.match && view.receipt) return { view };
       } while (Date.now() < end);
-      return { view: inspect(task)?.view, resumeName, delayed: true, error: '未确认送达，保留操作记录，不自动重发' };
+      return { view: inspect(task)?.view, delayed: true, error: '未确认送达，保留操作记录，不自动重发' };
     } catch (error) {
       return { error: error.message, view: inspect(task)?.view };
     }

@@ -86,7 +86,11 @@ async function recoverStaleRun(now) {
   if (!run.active) return run;
   const lastBeat = Number(run.heartbeatAt) || Number(run.startedAt) || 0;
   if (now - lastBeat > STALE_MS) {
-    return finalizeRunFromBackground('heartbeat_timeout', '任务心跳超时，已自动安全停止。', now);
+    const label=run.queue[run.queueIndex]?.label;
+    const reason=run.navigating && label && run.queryOwner?.index!==run.queueIndex
+      ? '切换到「'+label+'」后未收到新页面响应，已暂停。请先检查工作页。'
+      : '任务心跳超时，已自动安全停止。';
+    return finalizeRunFromBackground('heartbeat_timeout', reason, now);
   }
   return run;
 }
@@ -105,6 +109,9 @@ async function setScheduleNext(cfg, now, extra) {
 }
 
 async function startRunInternal(options) {
+  if (S.BUILD !== chrome.runtime.getManifest().version) {
+    return {ok:false,code:'VERSION_MISMATCH',message:'扩展未完整更新，请在扩展管理页重新加载。'};
+  }
   const source = options.source || 'manual';
   const dryRun = Boolean(options.dryRun);
   const preferredTabId = Number.isInteger(options.preferredTabId) ? options.preferredTabId : null;
@@ -138,7 +145,8 @@ async function startRunInternal(options) {
   }
 
   const history = S.normalizeHistory(stored[K.history]);
-  const pendingTimeout = !dryRun && S.reserveTimeout(oldRun,history,today);
+  // 仅筛选也会替换 runState，在此之前保留上次未确认点击的名额。
+  const pendingTimeout = S.reserveTimeout(oldRun,history,today);
   if (pendingTimeout) await storageSet({[K.history]:history});
   const daily = history.daily[today] || S.freshDaily();
   if (!dryRun && S.todayKey(new Date(oldRun.finishedAt)) === today && S.interruptedByReminder(oldRun)) {
@@ -169,6 +177,10 @@ async function startRunInternal(options) {
   let completedIds = [];
   if (quick && !cfg.degrees.length) return { ok: false, message: '请至少选择一项学历。' };
   if (source === 'list') {
+    // 仅定量、节奏等运行参数可以在预览后调整，收件范围和文字须与预览时一致。
+    if (!oldRun.configSnapshot || !S.sameSelection(oldRun.configSnapshot,cfg)) {
+      return {ok:false,code:'STALE_SELECTION',message:'筛选、话术或简历设置已变化，请重新仅筛选。'};
+    }
     pool = S.candidatePool(oldRun, options.previewId, options.links, queue);
     if (!pool) return { ok: false, message: '候选列表、链接或搜索条件已变化，未启动投递。' };
     if (oldRun.pool) {
@@ -213,7 +225,7 @@ async function startRunInternal(options) {
     startIndex = oldRun.queueIndex;
   }
   const continuing = untilLimit && oldRun.source === 'until_limit' &&
-    (['stopped','consecutive_failures'].includes(oldRun.reason) || S.interruptedByReminder(oldRun) ||
+    (['stopped','consecutive_failures','list_unavailable','page_redirected'].includes(oldRun.reason) || S.interruptedNavigation(oldRun) || S.interruptedByReminder(oldRun) ||
       S.interruptedByMismatch(oldRun) || pendingTimeout) &&
     oldRun.queue.map(item => item.url).join('|') === queueKey &&
     S.todayKey(new Date(oldRun.startedAt)) === today &&
@@ -252,6 +264,7 @@ async function startRunInternal(options) {
   const runState = {
     ...S.emptyRunState(),
     active: true,
+    workerBuild: S.BUILD,
     single,
     quick,
     pool,
@@ -419,6 +432,10 @@ async function handleMessage(message, sender) {
       if (owner?.index === run.queueIndex && owner.documentId !== sender.documentId) {
         return { ok: false };
       }
+      if (message.build!==S.BUILD || run.workerBuild!==S.BUILD) {
+        await finalizeRunFromBackground('version_mismatch','职位页与后台版本不一致，请重新加载扩展。');
+        return {ok:false};
+      }
       run.queryOwner = { index: run.queueIndex, documentId: sender.documentId };
       await storageSet({ [K.runState]: run });
       return { ok: true, run };
@@ -512,9 +529,10 @@ async function handleMessage(message, sender) {
       const tabs = await chrome.tabs.query({ url: 'https://www.zhipin.com/web/geek/chat*', currentWindow: true });
       if (tabs.length !== 1) return { ok: false, message: '请在本窗口仅打开一个 BOSS 消息页，选中对应会话。' };
       const { company, title, greetingText } = record;
-      const result = await chrome.tabs.sendMessage(tabs[0].id, { type: 'CHECK_CHAT', company, title, greetingText })
+      const result = await chrome.tabs.sendMessage(tabs[0].id, { type: 'CHECK_CHAT', company, title, greetingText,
+        at:record.at,contact:record.follow?.contact||record.contact })
         .catch(() => null);
-      if (!result) return { ok: false, message: '未核对到对应公司和职位。请刷新消息页并选中目标会话。' };
+      if (!result) return { ok: false, message: '公司、职位或招聘方未匹配，请选中目标会话再核对。' };
       if (result.blocked && !record.resumeName) record.resumeStatus = '发简历按钮不可用，请在双方回复后核对';
       if (result.available && record.resumeStatus?.startsWith('发简历按钮不可用')) {
         record.resumeStatus = '发简历按钮已开放，附件发送情况待核对';
@@ -522,6 +540,7 @@ async function handleMessage(message, sender) {
       if (result.receipt) {
         record.greetingStatus = '会话核验：' + result.receipt;
         record.verifiedAt = Date.now();
+        if (record.follow) Object.assign(record.follow,{state:'done',greetingClaimed:true,note:'已核实首条话术，后续由本人处理'});
       } else if (result.match) {
         record.greetingStatus = '会话已有相同文字，送达未核实';
       }
@@ -552,7 +571,7 @@ async function handleMessage(message, sender) {
     return tick();
   }
   if (type === 'PING') {
-    return { ok: true, backgroundWait: true };
+    return { ok: true, backgroundWait: true, build:S.BUILD };
   }
   return { ok: false, code: 'UNKNOWN_MESSAGE' };
 }
@@ -599,6 +618,22 @@ chrome.tabs.onUpdated.addListener((tabId, changeInfo, tab) => {
       return;
     }
     const target = run.queue[run.queueIndex] || {};
+    if (changeInfo.status === 'complete' && run.navigating && target.url && !S.urlMatchesJobQuery(url,target.url)) {
+      // 允许站点的正常中间跳转。只判断仍停在原处且没有执行文档接手的工作页。
+      setTimeout(()=>enqueue(async()=>{
+        const live=await chrome.tabs.get(tabId).catch(()=>null);
+        if (!live || live.pendingUrl || live.status!=='complete' || live.url!==url ||
+            S.urlMatchesJobQuery(live.url,target.url)) return;
+        const current=(await storageGet(K.runState))[K.runState];
+        if (!current?.active || current.stopRequested || !current.navigating ||
+            current.tabId!==tabId || current.runId!==run.runId || current.queueIndex!==run.queueIndex ||
+            current.queryOwner?.index===current.queueIndex) return;
+        const blocked=S.requiresVerification(live.url)||/登录|验证|异常|限制/.test(live.title||'');
+        await finalizeRunFromBackground(blocked?'challenge':'page_redirected',
+          '「'+target.label+'」未进入目标职位列表，已暂停。请检查工作页的登录、验证或跳转提示。');
+      }).catch(()=>{}),2200);
+      return;
+    }
     if (changeInfo.status === 'complete' && !run.navigating && target.url && !S.urlMatchesJobQuery(url, target.url)) {
       if (!S.isBossJobUrl(url)) {
         await finalizeRunFromBackground('navigated_away', '投递页已离开职位列表，任务已停止。');

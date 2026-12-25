@@ -1,4 +1,4 @@
-/* 全部自动跟进在 Service Worker 的写入队列中串行执行。
+/* 首次话术在 Service Worker 的写入队列中串行执行。
  * 只管理扩展自己创建的消息页，记录的状态与去重标记跨重启保留。
  */
 const BossFollow = (() => {
@@ -59,18 +59,18 @@ const BossFollow = (() => {
       record.follow.resumeClaimed = true;
       record.resumeStatus = '会话中已看到本人发送的简历';
     } else if (!record.follow.resumeClaimed) {
-      record.resumeStatus = view.blocked ? '发简历暂不可用' : '等待对方回复和附件入口开放';
+      record.resumeStatus = '后续请在手机上处理';
     }
   }
 
   async function advance(tab, history, record) {
-    const { at, key, company, title, greetingText, configuredResume, follow: f } = record;
-    const args = { at, key, company, title, greetingText, configuredResume, contact: f.contact, newest: f.newest };
+    const { at, key, company, title, greetingText, follow: f } = record;
+    const args = { at, key, company, title, greetingText, contact: f.contact };
     const result = await send(tab, { type: 'FOLLOW_FIND', ...args });
     if (cancelled.has(at)) return;
     if (!result?.view) {
       if (result?.draftElsewhere) {
-        update(record, 'queued', result.note);
+        update(record, 'review', result.note);
         return 'draft';
       }
       if (result?.stale && !f.greetingClaimed && !tab.active && Date.now() - lastRefresh > 30000 &&
@@ -86,52 +86,37 @@ const BossFollow = (() => {
       }
       const state = result?.stop ? 'review' : 'queued';
       const note = result?.note || '等待消息页加载，请保持 Edge 登录';
-      if (!result?.stop && record.verifiedAt && !f.resumeClaimed) {
-        // 老会话可能被挤出最近列表。保留既有回执，后续仅在回复重新出现时匹配。
-        update(record, 'waiting', '话术已送达，等待会话重新出现在消息列表');
-      } else if (f.misses >= 4) update(record, 'review', note + '，请核对后再继续');
+      if (f.misses >= 4) update(record, 'review', note + '，请核对后再继续');
       else update(record, state, note);
       f.misses = (f.misses || 0) + 1;
       return;
     }
     f.misses = 0;
-    let view = result.view;
-    // 一次最多执行补发、简历各一步。下一步必须重新读取真实界面状态。
-    for (let step = 0; step < 3; step++) {
-      syncReceipt(record, view);
-      if (f.greetingClaimed && !view.receipt && !view.refused && f.receiptChecks > 0) {
-        f.receiptChecks--;
-        update(record, 'checking', '等待迟到的回执，仅核验，不重新发送');
-        return;
-      }
-      const decision = S.followDecision(record, view);
-      update(record, decision.state, decision.note);
-      if (!decision.action || cancelled.has(at)) return;
-      const greeting = decision.action === 'greeting';
-      const claim = greeting ? 'greetingClaimed' : 'resumeClaimed';
-      if (f[claim]) return;
-      f[claim] = true;
-      if (greeting) record.greetingStatus = '补发已锁定，等待回执';
-      else record.resumeStatus = '附件操作已锁定，等待回执';
-      await storageSet({ [K.history]: history });
-      if (cancelled.has(at)) return;
-      const outcome = await send(tab, { type: 'FOLLOW_SEND', ...args, client: result.client, action: decision.action });
-      if (outcome?.resumeName) record.resumeName = outcome.resumeName;
-      if (outcome?.view) syncReceipt(record, outcome.view);
-      if (!outcome?.view || outcome.error) {
-        if (greeting && outcome?.delayed) {
-          f.receiptChecks = 4;
-          record.greetingStatus = '等待送达回执';
-          update(record, 'checking', '回执延迟，仅核验，不重新发送');
-          return;
-        }
-        const note = outcome?.error || '页面连接中断，提交结果不明，不自动重发';
-        if (greeting && !outcome?.view?.match) record.greetingStatus = '补发待核实';
-        if (!greeting && !outcome?.view?.hasResume) record.resumeStatus = '附件待核实';
-        update(record, 'review', note);
-        return;
-      }
-      view = outcome.view;
+    const view = result.view;
+    syncReceipt(record,view);
+    if (f.greetingClaimed && !record.verifiedAt && !view.reply && f.receiptChecks > 0) {
+      f.receiptChecks--;
+      update(record,'checking','仅核验首次话术回执');
+      return;
+    }
+    const decision = S.followDecision(record,view);
+    update(record,decision.state,decision.note);
+    if (decision.action !== 'greeting' || f.greetingClaimed || cancelled.has(at)) return;
+    f.greetingClaimed = true;
+    record.greetingStatus = '补发已锁定，等待回执';
+    await storageSet({[K.history]:history});
+    if (cancelled.has(at) || !S.followActive(record)) return;
+    const outcome = await send(tab,{type:'FOLLOW_SEND',...args,client:result.client,action:'greeting'});
+    if (outcome?.view) syncReceipt(record,outcome.view);
+    if (record.verifiedAt) update(record,'done','首条话术已送达，后续请用手机沟通');
+    else if (outcome?.view?.reply) update(record,'stopped','对方已有回复，交由本人处理');
+    else if (outcome?.delayed) {
+      f.receiptChecks = 4;
+      record.greetingStatus = '等待送达回执';
+      update(record,'checking','回执延迟，仅核验，不重新发送');
+    } else {
+      if (!outcome?.view?.match) record.greetingStatus = '补发待核实';
+      update(record,'review',outcome?.error || '提交结果不明，不自动重发');
     }
   }
 
@@ -145,21 +130,8 @@ const BossFollow = (() => {
           run.queryOwner?.documentId !== slotOwner.documentId) return;
     } else if (run?.active) return;
     const history = S.normalizeHistory(data[K.history]);
-    for (const record of history.records) {
-      const f = record.follow;
-      if (f?.state === 'review' && f.note === '当前消息页有草稿，未切换会话') {
-        update(record, 'queued', '等待核对会话');
-      }
-      if (f?.state === 'review' && f.greetingClaimed && !f.resumeClaimed && f.receiptChecks === undefined &&
-          ['未确认送达，保留操作记录，不自动重发', '输入框回读或发送按钮核对未通过，请检查草稿'].includes(f.note) &&
-          record.greetingStatus === '补发待核实' &&
-          record.batchId === run?.batchId) {
-        f.receiptChecks = 4;
-        update(record, 'checking', '等待迟到的回执，仅核验，不重新发送');
-      }
-    }
     const pending = history.records.filter(S.followActive)
-      .filter(row => !slotOwner || row.follow.state !== 'waiting' || Date.now() - row.follow.checkedAt >= 30000)
+      .filter(row => row.batchId === run?.batchId)
       .sort((a, b) => S.followPriority(a) - S.followPriority(b) ||
         (a.follow.checkedAt || 0) - (b.follow.checkedAt || 0));
     if (!pending.length) return;
@@ -181,7 +153,7 @@ const BossFollow = (() => {
       const outcome = await advance(tab, history, record);
       await storageSet({ [K.history]: history });
       if (outcome === 'draft' || outcome === 'refresh' ||
-          (slotOwner && (!alreadyClaimed && record.follow.greetingClaimed || record.follow.resumeClaimed))) break;
+          (slotOwner && !alreadyClaimed && record.follow.greetingClaimed)) break;
     }
   }
 
@@ -189,7 +161,7 @@ const BossFollow = (() => {
     if (scheduled) return;
     scheduled = true;
     ready.then(() => enqueue(() => cycle()))
-      .catch(() => console.warn('自动跟进暂时不可用，下次仅检查未完成记录'))
+      .catch(() => console.warn('首次话术暂时不可用，下次仅检查未完成记录'))
       .finally(() => { scheduled = false; });
   }
 
@@ -213,8 +185,8 @@ const BossFollow = (() => {
         const record = history.records.find(item => item.key === key && item.at === at);
         if (!record?.follow) return { ok: false };
         if (action === 'stop') {
-          update(record, 'stopped', '已停止自动跟进');
-        } else if (action === 'check' && (S.followActive(record) || record.follow.state === 'review')) {
+          update(record, 'stopped', '已停止首条话术处理');
+        } else if (action === 'check' && record.follow.initialOnly && !record.verifiedAt && Date.now()-at < 600000 && (S.followActive(record) || record.follow.state === 'review')) {
           record.follow.misses = 0;
           update(record, 'queued', '已安排重新核对');
         } else return { ok: false };
@@ -313,9 +285,9 @@ const BossFollow = (() => {
       if (r.verifiedAt) {
         verified++;
         r.auditNote = '已核实，不再补发';
-        if (!r.follow.resumeClaimed && !view?.refused) update(r,'waiting','话术已送达，等待招聘方文字回复');
-      } else if (view?.refused) {
-        update(r,'stopped','对方已拒收，不补发');
+        update(r,'done','首条话术已送达，后续请用手机沟通');
+      } else if (view?.reply) {
+        update(r,'stopped','对方已回复，不补发');
       } else if (view?.match) r.auditNote = '已有相同文案，未重复发送';
       r.auditAt = Date.now();
       await storageSet({[K.history]:history});

@@ -4,7 +4,7 @@
   const P = root.BossProfiles || require('./profiles.js');
   const platforms = Object.freeze({
     boss: { label:'BOSS 直聘', automatic:true, types:['text'], resume:true,
-      detail:'自动匹配岗位、补发话术及回复后发送站内简历。图片、ZIP 仅在资料库内备选。' },
+      detail:'快速投递并发送固定开场白，后续由你在手机上沟通。图片、ZIP 仅在资料库内备选。' },
     form: { label:'企业招聘表单', automatic:false, types:['text','image','zip'], resume:false,
       detail:'在当前 HTTPS 招聘页识别标准表单。确认后填入自荐文字及作品附件，由你在原站提交。' }
   });

@@ -109,6 +109,10 @@ async function main() {
 
   await context.route('https://www.zhipin.com/**', async (route) => {
     const url = new URL(route.request().url());
+    if (url.searchParams.get('query')==='OFFLIST') {
+      await route.fulfill({status:302,headers:{location:'https://www.zhipin.com/'},body:''});
+      return;
+    }
     if (url.pathname === '/web/geek/jobs' || url.pathname === '/web/geek/job') {
       await route.fulfill({ status: 200, contentType: 'text/html; charset=utf-8', body: FIXTURE_HTML });
     } else if (url.pathname === '/web/geek/chat' && (quick || process.argv.includes('--follow') || process.argv.includes('--audit'))) {
@@ -150,6 +154,135 @@ async function main() {
   await panel.waitForFunction(() => document.getElementById('dailyMax').value !== '', null, { timeout: 15000 });
   await panel.screenshot({ path: path.join(ARTIFACTS, 'panel-initial.png'), fullPage: true });
 
+  if(process.argv.includes('--quality')){
+    const other=await context.newPage();
+    await other.goto(panel.url());
+    await other.waitForSelector('#dryBtn:enabled');
+    await panel.fill('#searchKeywords','NESTED,DUPLICATE');
+    await panel.fill('#quickTarget','1');
+    await panel.waitForTimeout(750);
+    const synced=await other.inputValue('#quickTarget');
+    await other.close();
+    const before=await getStorage(panel);
+    await panel.click('[data-tab="settings"]');
+    await panel.click('#probeList');
+    await panel.waitForFunction(()=>!document.querySelector('#probeList').disabled,null,{timeout:25000});
+    log('probe',await panel.innerText('#probeResult'));
+    assert.match(await panel.innerText('#probeResult'),/卡片 2，可核实 2，历史已处理 0，符合条件 2/);
+    await panel.click('#probeAll');
+    await panel.waitForFunction(()=>document.querySelector('#probeResult').textContent.includes('检测结束'),null,{timeout:40000});
+    assert.match(await panel.innerText('#probeResult'),/去重后 3 个岗位，历史已处理 0，符合 3/);
+    assert.equal(await panel.locator('#probeRows li').count(),2);
+    assert.equal((await readMockLog(context)).filter(e=>e.type==='apply-click'||e.type==='open').length,0);
+    await panel.click('#probeAll');
+    await panel.click('#probeStop');
+    await panel.waitForFunction(()=>!document.querySelector('#probeAll').disabled);
+    assert.match(await panel.innerText('#probeResult'),/已停止检测/);
+    const after=await getStorage(panel);
+    assert.deepEqual(after.history,before.history);
+    assert.deepEqual(after.runState,before.runState);
+    await panel.click('[data-tab="filters"]');
+    await panel.click('#dryBtn');
+    const scan=await waitForRunFinish(panel,0,true,30000);
+    const ids=scan.candidates.map(c=>c.jobId);
+    log('2nd panel',synced,'candidates',ids);
+    assert.equal(synced,'1');
+    assert.deepEqual(ids,['shared','only-one','only-two']);
+    assert.equal(scan.counts.matched,3);
+    assert.equal(scan.candidates[0].area,'杭州·西湖区·三墩');
+    assert.equal((await readMockLog(context)).filter(e=>e.type==='apply-click').length,0);
+    const changed=await panel.evaluate(async previewId=>{
+      const {config}=await chrome.storage.local.get('config');
+      config.roleBook.items[0].body='修改后的招呼，不得按旧预览发送';
+      await chrome.storage.local.set({config});
+      return chrome.runtime.sendMessage({type:'APPLY_LIST',previewId});
+    },scan.runId);
+    assert.equal(changed.ok,false);
+    assert.equal(changed.code,'STALE_SELECTION');
+    assert.equal((await getStorage(panel)).runState.runId,scan.runId);
+    assert.deepEqual(pageErrors,[]);
+    await context.close();
+    fs.rmSync(userDataDir,{recursive:true,force:true});
+    log('QUALITY PASS');
+    return;
+  }
+  if(process.argv.includes('--redirect')){
+    const start=await panel.evaluate(async()=>{
+      const {config}=await chrome.storage.local.get('config');
+      config.search.keywords=['EMPTY','OFFLIST','LAST'];
+      return chrome.runtime.sendMessage({type:'START_UNTIL_LIMIT',pendingConfig:config});
+    });
+    assert.ok(start.ok);
+    const ended=await waitForRunFinish(panel,0,false,9000);
+    assert.equal(ended.runId,start.runId);
+    assert.equal(ended.reason,'page_redirected');
+    assert.equal(ended.queueIndex,1);
+    assert.equal(ended.counts.applied,0);
+    assert.equal((await readMockLog(context)).filter(e=>e.type==='apply-click').length,0);
+    assert.deepEqual(pageErrors,[]);
+    await context.close();
+    fs.rmSync(userDataDir,{recursive:true,force:true});
+    log('REDIRECT PASS');
+    return;
+  }
+  if(process.argv.includes('--switch')){
+    const {config}=await getStorage(panel);
+    config.search.keywords=['LAST','FLICKER'];
+    config.limits.dailyMax=1;
+    const queue=S.buildQueue(S.quickConfig(config)).queries;
+    const now=Date.now();
+    const prev={...S.emptyRunState(),active:false,source:'until_limit',runId:'earlier',batchId:'retained',
+      configSnapshot:S.quickConfig(config),startedAt:now-5000,finishedAt:now-2000,quick:true,
+      queue,queueIndex:1,queryOwner:{index:0,documentId:'old'},reason:'heartbeat_timeout',
+      logs:[{text:'「'+queue[0].label+'」已处理完，切换搜索「'+queue[1].label+'」'},{text:'后台停止'}]};
+    await panel.evaluate(async ({config,prev})=>chrome.storage.local.set({config,runState:prev}),{config,prev});
+    const launch=await panel.evaluate(()=>chrome.runtime.sendMessage({type:'START_UNTIL_LIMIT'}));
+    assert.ok(launch.ok,launch.message);
+    const result=await waitForRunFinish(panel,prev.startedAt,false,30000);
+    const events=(await readMockLog(context)).filter(e=>e.type==='apply-click').map(e=>e.jobId);
+    log('resume',result.queueIndex,result.batchId,result.reason,events);
+    assert.equal(result.batchId,'retained');
+    assert.equal(result.queueIndex,1);
+    assert.deepEqual(events,['after-empty']);
+    assert.deepEqual(pageErrors,[]);
+    await context.close();
+    fs.rmSync(userDataDir,{recursive:true,force:true});
+    log('SWITCH PASS');
+    return;
+  }
+  if(process.argv.includes('--recovery')){
+    const results=[];
+    for (const [keywords,expected,count] of [
+      ['BLANK,LAST','list_unavailable',0],
+      ['SLOWLIST','daily_limit_local',1],
+      ['EMPTY,SLOWACK','daily_limit_local',1],
+      ['LOGINLATE,LAST','login_required',0],
+    ]) {
+      const before=await getStorage(panel);
+      const target=S.quotaUsed(before.history.daily[S.todayKey(new Date())]||{})+1;
+      const ack=await panel.evaluate(async ({keywords,target})=>{
+        const {config}=await chrome.storage.local.get('config');
+        config.search.keywords=keywords.split(',');
+        config.limits.dailyMax=target;
+        config.limits.maxScrollAttempts=1;
+        config.delays.pageSeconds=1;
+        return chrome.runtime.sendMessage({type:'START_UNTIL_LIMIT',pendingConfig:config});
+      },{keywords,target});
+      assert.ok(ack.ok,ack.message);
+      const result=await waitForRunFinish(panel,before.runState.startedAt||0,false,45000);
+      log(keywords,result.reason,result.counts);
+      results.push([result.reason,result.counts.applied,expected,count]);
+    }
+    const clicks=(await readMockLog(context)).filter(row=>row.type==='apply-click').map(r=>r.jobId);
+    log('clicks',clicks);
+    assert.deepEqual(clicks,['latecard','slowack']);
+    for(const [reason,applied,expected,count] of results)assert.deepEqual([reason,applied],[expected,count]);
+    assert.deepEqual(pageErrors,[]);
+    await context.close();
+    fs.rmSync(userDataDir,{recursive:true,force:true});
+    log('RECOVERY PASS');
+    return;
+  }
   if(process.argv.includes('--studio')){
     const { studioTest }=await import('./studio.e2e.mjs');
     await studioTest({panel,context,extensionId,ROOT,ARTIFACTS,waitForRunFinish,getStorage});
@@ -535,11 +668,11 @@ async function main() {
     const actions = await readMockLog(context);
     assert.deepEqual(actions.filter(row => row.type === 'open').map(r => r.jobId), ['cad-001']);
     assert.deepEqual(actions.filter(row => row.type === 'apply-click').map(r => r.jobId), ['cad-001']);
-    await panel.waitForFunction(() => document.querySelector('#followList').textContent.includes('等待招聘方文字回复'), null, {timeout:15000});
+    await panel.waitForFunction(() => document.querySelector('#batchSummary').textContent.includes('话术有回执 1'), null, {timeout:15000});
     assert.match(await panel.locator('#batchSummary').innerText(), /话术有回执 1/);
     const chat = context.pages().find(p => p.url().includes('/web/geek/chat'));
     assert.equal(await chat.evaluate(() => window.counts.greeting), 1);
-    await panel.getByRole('button', {name:'停止跟进'}).click();
+    assert.equal((await getStorage(panel)).history.records.at(-1).follow.state,'done');
     await panel.waitForFunction(() => document.querySelector('#followList').hidden);
     await chat.evaluate(() => window.addReply('请发送简历'));
     await panel.waitForTimeout(2400);
@@ -586,12 +719,18 @@ async function main() {
       log(context.pages().map(page => page.url()), pageErrors);
       throw new Error('未到达跟进状态 ' + state);
     };
-    await wait('waiting');
+    await wait('done');
     assert.match(await panel.locator('#receiptStatus').innerText(), /送达/);
     const chat = context.pages().find(p => p.url().includes('/web/geek/chat'));
     const counts = () => chat.evaluate(() => window.counts);
     assert.deepEqual(await counts(), { greeting: 1, resume: 0, confirm: 0 });
     assert.equal((await latest()).greetingStatus, '会话核验：送达');
+    const receipt = await latest();
+    const checkManual=()=>panel.evaluate(r=>chrome.runtime.sendMessage({type:'CHECK_RECEIPT',at:r.at,key:r.key}),receipt);
+    await chat.evaluate(()=>document.querySelector('main span').textContent='李女士');
+    assert.equal((await checkManual()).ok,false,'同岗位另一人不能核销这条回执');
+    await chat.evaluate(()=>document.querySelector('main span').textContent='陈女士');
+    assert.equal((await checkManual()).ok,true);
     assert.equal(await chat.locator('#outgoing').innerText(), (await latest()).greetingText.replace(/\n/g, ' '));
     await chat.evaluate(value => { window.expectedResume = value; }, newest ? '默认简历' : 'CAD方向简历');
     await panel.screenshot({ path: path.join(ARTIFACTS, 'follow-wait.png'), fullPage: true });
@@ -602,13 +741,11 @@ async function main() {
     await panel.waitForTimeout(2400);
     assert.equal((await counts()).resume, 0);
     await chat.evaluate(() => { document.querySelector('.toolbar-btn').classList.remove('unable'); window.addReply('谢谢'); });
-    await wait('done');
-    assert.equal((await latest()).resumeName, newest ? '默认简历' : 'CAD方向简历');
-    assert.match((await latest()).resumeStatus, /已看到/);
-    assert.deepEqual(await counts(), { greeting: 1, resume: 1, confirm: 1 });
     await chat.evaluate(() => window.addReply('重复回复'));
     await panel.waitForTimeout(2000);
-    assert.deepEqual(await counts(), { greeting: 1, resume: 1, confirm: 1 });
+    assert.equal((await latest()).follow.state,'done');
+    assert.equal((await latest()).follow.resumeClaimed,false);
+    assert.deepEqual(await counts(), {greeting:1,resume:0,confirm:0});
     assert.equal((await getStorage(panel)).history.records.length, 1);
     assert.deepEqual(pageErrors, []);
     await context.close();
@@ -646,6 +783,7 @@ async function main() {
     await chat.evaluate(r => {
       document.querySelector('#title').textContent = r.title;
       document.querySelector('#company').textContent = '错误公司';
+      document.querySelector('#company').insertAdjacentHTML('beforebegin','<span>陈女士</span>');
       document.querySelector('.text-content').textContent = r.greetingText;
     }, record);
     const check = () => panel.evaluate(r => chrome.runtime.sendMessage({ type: 'CHECK_RECEIPT', key:r.key, at:r.at }), record);
@@ -907,7 +1045,9 @@ async function main() {
   assert.equal((await scenario('draft')).reason, 'manual_attention');
   assert.equal((await scenario('ambiguous')).reason, 'resume_not_found');
   assert.equal((await scenario('timeout')).reason, 'unconfirmed');
+  assert.ok((await getStorage(panel)).history.daily[today].reservations.includes('id:timeout'));
   assert.equal((await scenario('timeout')).counts.skipped, 1);
+  assert.equal((await getStorage(panel)).history.daily[today].reservations.filter(x=>x==='id:timeout').length,1);
   mockLog = await readMockLog(context);
   assert.equal(mockLog.filter(e => e.type === 'apply-click' && e.jobId === 'timeout').length, 1);
   assert.equal(mockLog.some(e => e.type === 'apply-click' && ['stale', 'draft'].includes(e.jobId)), false);

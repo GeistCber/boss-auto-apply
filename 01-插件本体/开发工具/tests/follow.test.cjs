@@ -14,7 +14,7 @@ test('招聘方全名可带活跃状态，不能部分匹配或只匹配职称',
   assert.equal(S.displayContactKey('刚刚活跃'), '');
 });
 
-const task = { follow: { state: 'queued', newest: true } };
+const task = { at:Date.now(),follow: { state: 'queued', initialOnly:true } };
 const initial = { firstContact: true, canWrite: true };
 const replied = { match: true, receipt: '已读', reply: true, available: true };
 
@@ -35,15 +35,24 @@ test('只补发明确的首次沟通，已有草稿、旧对话及未核实的�
   for (const extra of [{ draft: true }, { firstContact: false }, { refused: true }, { match: true }]) {
     assert.equal(S.followDecision(task, { ...initial, ...extra }).action, undefined);
   }
-  const restored = S.normalizeHistory({ records: [{ follow: { state: 'checking', greetingClaimed: true } }] });
+  const restored = S.normalizeHistory({ records: [{ at:Date.now(),follow: { initialOnly:true,state: 'checking', greetingClaimed: true } }] });
   assert.equal(S.followDecision(restored.records[0], initial).state, 'review');
 });
-test('附件需要已送达的交流词、招聘方文字回复和可用按钮，拒收或已有附件均拦截', () => {
-  assert.equal(S.followDecision(task, replied).action, 'resume');
-  for (const extra of [{ receipt: '' }, { refused: true }, { hasResume: true }, { draft: true }, { reply: false }, { available: false }]) {
-    assert.equal(S.followDecision(task, { ...replied, ...extra }).action, undefined);
+test('首条话术送达后结束，收到回复不发附件也不追加文字',()=>{
+  for(const reply of [false,true]){
+    const result=S.followDecision(task,{...replied,reply});
+    assert.equal(result.state,'done');
+    assert.equal(result.action,undefined);
   }
-  assert.equal(S.followDecision({ follow: { ...task.follow, newest: false } }, replied).action, undefined);
-  assert.equal(S.followDecision({ ...task, resumeName: '已选简历' }, replied).state, 'done');
-  assert.equal(S.followDecision({ follow: { ...task.follow, resumeClaimed: true } }, replied).state, 'review');
+  for(const extra of [{reply:true},{hasResume:true},{refused:true},{draft:true}]){
+    assert.equal(S.followDecision(task,{...initial,...extra}).action,undefined);
+  }
+});
+test('旧版记录、超时和已核实的会话不再轮询',()=>{
+  assert.ok(S.followActive(task));
+  for(const row of [{...task,follow:{state:'waiting'}},{...task,follow:{state:'queued'}},
+    {...task,verifiedAt:Date.now()},{...task,at:Date.now()-601000}]){
+    assert.equal(S.followActive(row),false);
+    assert.equal(S.followDecision(row,initial).action,undefined);
+  }
 });

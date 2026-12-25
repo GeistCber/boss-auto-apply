@@ -5,6 +5,7 @@ function recruitmentForm(request) {
   const visible=el=>el.isConnected && el.getClientRects().length>0 && getComputedStyle(el).visibility==='visible' &&
     !el.matches(':disabled,[readonly],[aria-disabled=true]') && !el.closest('[hidden],[inert],[aria-hidden=true]');
   const clean=text=>String(text||'').replace(/\s+/g,' ').trim().slice(0,100);
+  const labelOf=el=>clean(el.getAttribute('aria-label') || el.labels?.[0]?.innerText || el.placeholder || el.name);
   const fields=[];
   const controls=[];
   const pageTitle=clean(document.querySelector('h1')?.innerText || document.title);
@@ -13,7 +14,7 @@ function recruitmentForm(request) {
     if (!form || !visible(el) || el.hasAttribute('webkitdirectory') || form.querySelector('input[type=password]')) continue;
     const target=new URL(form.action || location.href,location.href);
     if(target.origin!==location.origin) continue;
-    const label=clean(el.getAttribute('aria-label') || el.labels?.[0]?.innerText || el.placeholder || el.name);
+    const label=labelOf(el);
     if(!label || /密码|验证码|身份证|证件照|护照|登录|password|captcha|passport/i.test(label)) continue;
     const file=el.type==='file';
     if(!/自荐|自我介绍|求职|应聘|作品|项目|附件|补充|简历|个人介绍|上传|cover.?letter|portfolio|resume|attach|application|introduction|work.?sample/i.test(label)) continue;
@@ -50,6 +51,8 @@ function recruitmentForm(request) {
   }
   function intact(c) {
     return visible(c.el)&&c.el.form===form && location.href===spec.url &&
+      !form.querySelector('input[type=password]') && !c.el.hasAttribute('webkitdirectory') &&
+      labelOf(c.el)===c.field.label && c.field.file===(c.el.type==='file') &&
       c.field.action===form.action && c.field.method===form.method && c.field.name===c.el.name &&
       pageTitle===clean(document.querySelector('h1')?.innerText||document.title);
   }

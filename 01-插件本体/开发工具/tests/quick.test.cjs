@@ -3,6 +3,49 @@ const test = require('node:test');
 const assert = require('node:assert/strict');
 const S = require('../../lib/shared.js');
 
+test('中文年限范围取下界，同时识别两和二',()=>{
+  for(const value of ['一年到三年','一至三年','两至五年','二到四年'])
+    assert.equal(S.cardQualifications('开发',[value]).senior,false,value);
+  assert.equal(S.cardQualifications('开发',['三至五年']).senior,true);
+});
+
+test('定量目标可以调整，但简历、职业、城市和学历修改使限定名单失效',()=>{
+  const a=S.normalizeConfig({search:{keywords:['Qt']}});
+  assert.equal(S.sameSelection(a,{...a,quickTarget:10}),true);
+  for(const mutate of [b=>b.degrees.pop(),b=>b.roleBook.items[0].body+='新',
+      b=>b.filters.resume.fallbackResumeName='其他简历',b=>b.search.keywords.push('CAD')]){
+    const b=structuredClone(a);mutate(b);
+    assert.equal(S.sameSelection(a,b),false);
+  }
+});
+
+test('一次准备后批量筛选沿用历史去重、学历、排除词和职业匹配',()=>{
+  const cfg=S.quickConfig({filters:{tags:{exclude:['销售']}}});
+  const screen=S.createQuickScreen(cfg);
+  const original=structuredClone(cfg);
+  for (const title of ['Qt 开发','AI 应用','C# 研发','Qt 销售','普通文员']){
+    for (const education of ['本科','大专','硕士'])for(const senior of [true,false]){
+      const info={title,jobId:'example',company:'公司',education,senior,tags:[],quick:true};
+      const old=!S.quickReject(info,cfg,{},'Qt') && S.evaluateJob(info,cfg).pass &&
+        S.quickGreeting(info,true,Infinity,cfg.roleBook);
+      const actual=screen(info,{},'Qt');
+      assert.equal(!actual.reject,!!old);
+      if(old)assert.deepEqual(actual.greeting,old);
+      assert.ok(screen(info,{'id:example':{status:'pending'}},'Qt').reject);
+    }
+  }
+  assert.deepEqual(cfg,original);
+});
+
+test('心跳超时只认领已切换但未接管的同一搜索组，不自动跳过或重试提交',()=>{
+  const run={reason:'heartbeat_timeout',source:'until_limit',active:false,queueIndex:1,
+    queue:[{label:'甲'},{label:'乙'}],queryOwner:{index:0},logs:[{text:'「甲」已处理完，切换搜索「乙」'},{text:'后台停止'}]};
+  assert.ok(S.interruptedNavigation(run));
+  for(const changes of [{queryOwner:{index:1}},{logs:[]},{reason:'challenge'},{dryRun:true},{active:true}]){
+    assert.ok(!S.interruptedNavigation({...run,...changes}));
+  }
+});
+
 test('平台限额与成功数独立，识别旧版停止状态、跨日失效、试运行不消耗额度',()=>{
   const day=new Date(2026,11,24,22,30);
   const stopped={active:false,dryRun:false,reason:'platform_limit',finishedAt:day.getTime(),counts:{applied:149}};
@@ -17,9 +60,13 @@ test('结果不明仅预留一个名额，重复续接不累加，余额校准�
   const now=Date.now(), today=S.todayKey(new Date(now));
   const run={source:'until_limit',reason:'unconfirmed',message:'点击“立即沟通”后未收到 BOSS 的成功反馈，可能页面较慢或按钮未生效',startedAt:now-30000,finishedAt:now};
   const history=S.normalizeHistory({daily:{[today]:{applied:119}},seen:{x:{status:'pending',at:now-7000}}});
+  const projected=S.displayedDay(history,run,today);
+  assert.deepEqual(projected.reservations,['x']);
+  assert.equal(history.daily[today].reservations,undefined,'显示额度不能修改真实记录');
   assert.equal(S.reserveTimeout({...run,reason:'challenge'},history,today),false);
   assert.ok(S.reserveTimeout(run,history,today));
   assert.ok(S.reserveTimeout(run,history,today));
+  assert.equal(S.quotaUsed(S.displayedDay(history,run,today)),120);
   const day=S.normalizeHistory(history).daily[today];
   assert.equal(S.quotaUsed(day),120);
   assert.equal(day.applied,119);

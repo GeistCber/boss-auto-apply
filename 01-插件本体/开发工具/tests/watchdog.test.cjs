@@ -125,11 +125,11 @@ test('冻结消息页仅在没有进行中的提交时替换',async()=>{
   f.run.heartbeatAt=Date.now();
   f.session.followTabId=41;
   f.pages.set(41,{...f.original,id:41,url:'https://www.zhipin.com/web/geek/chat'});
-  const follow={state:'checking',checkedAt:Date.now()};
-  f.data.history.records.push({follow});
+  const follow={initialOnly:true,state:'checking',checkedAt:Date.now()};
+  f.data.history.records.push({at:Date.now(),follow});
   await f.check();
   assert.equal(f.session.followTabId,41);
-  follow.state='waiting';
+  follow.state='queued';
   await f.check();
   assert.equal(f.session.followTabId,50);
   assert.equal(f.pages.get(50).url,'https://www.zhipin.com/web/geek/chat');
@@ -147,7 +147,7 @@ test('窗口在前台时仅恢复本任务同窗口的非活动消息页，不�
     if(scenario==='pending') tab.pendingUrl='https://www.zhipin.com/';
     f.pages.set(41,tab);
     f.pages.set(42,{id:42,active:true,windowId:11,url:'about:blank'});
-    f.data.history.records.push({follow:{state:'queued'}});
+    f.data.history.records.push({at:Date.now(),follow:{initialOnly:true,state:'queued'}});
     await f.check();
     assert.equal(f.session.followTabId,scenario==='background'?50:41);
     assert.equal(f.pages.get(42).active,true);
@@ -156,13 +156,13 @@ test('窗口在前台时仅恢复本任务同窗口的非活动消息页，不�
   }
 });
 
-test('当天投满后仅恢复已开启跟进的专用消息页，不重启搜索或绕过验证',async()=>{
+test('当天投满后仅恢复有待发首条话术的专用消息页，不重启搜索或绕过验证',async()=>{
   for(const reason of ['daily_limit_local','platform_limit','search_exhausted','challenge','stopped']){
     const f=fixture();
     Object.assign(f.run,{active:false,reason,autoFollow:true});
     f.session.followTabId=41;
     f.pages.set(41,{...f.original,id:41,frozen:false,discarded:true,url:'https://www.zhipin.com/web/geek/chat'});
-    f.data.history.records.push({follow:{state:'waiting'}});
+    f.data.history.records.push({at:Date.now(),follow:{initialOnly:true,state:'queued'}});
     await f.check();
     assert.equal(f.session.followTabId,['challenge','stopped'].includes(reason)?41:50);
     assert.equal(f.data.runState.active,false);

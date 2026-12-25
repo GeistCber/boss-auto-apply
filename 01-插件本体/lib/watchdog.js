@@ -23,7 +23,7 @@
       if (win.state !== 'minimized' || win.focused) return;
     }
     const { history } = await chrome.storage.local.get('history');
-    const available = h => h?.records?.some(S.followActive) && !h.records.some(r =>
+    const available = h => h?.records?.some(r => r.batchId === run.batchId && S.followActive(r)) && !h.records.some(r =>
       r.follow?.state === 'checking' && Date.now() - r.follow.checkedAt < 30000);
     if (!available(history)) return;
     const next = await chrome.tabs.create({ windowId: old.windowId, url:'about:blank', active:false });
@@ -54,7 +54,7 @@
     new URL(tab.url).searchParams.get('bossRun') === r.runId && !/登录|验证|异常|限制/.test(tab.title || '');
 
   const idleStage = run => (run.navigating && run.queryOwner?.index !== run.queueIndex) ||
-    /^(已扫描 |跳过：|正在处理：|准备打开搜索：|已建立沟通：|查看：)/.test(run.current || '');
+    /^(已扫描 |跳过：|正在处理：|等待职位列表：|准备打开搜索：|已建立沟通：|查看：)/.test(run.current || '');
 
   // Edge 回收页面可能同时更换标签页编号。仅凭同一轮唯一标识、搜索词及城市重新定位。
   async function locate(run) {

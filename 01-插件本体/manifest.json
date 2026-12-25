@@ -2,7 +2,7 @@
   "manifest_version": 3,
   "name": "BOSS 自动投递助手",
   "short_name": "BOSS 自动投递",
-  "version": "2.1.0",
+  "version": "2.1.3",
   "key": "MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEAr3zXkrJqkMmRq3QraLFRGvgxKs51syDd/IOnDOOsHBHSfu06+9Utqf2kXAUuO0+0WWfvXvHr5RdAPOXN40VpXRa6QNjynsJBhaYPRzBGStZCTDvDSRWVO9zzNJWm/dcNbJ889WEbRHK1Zu+sFQ6d46ACmpn4p/AVawTBan1rGiGKsXxPqSzGp6TQqoFO7EQOzVorMp7qvcl52DHVelm7Nc0/tM5DyAVQ18nxsqa+E7+LxFMJVzc2hDX6ksVuxcEdGmeB3I/OXrKL8rhI1m6p3BxPB2XdtDlGIUsCviVQ8V18MNmvUwfzT06zYhPvTPpx3gs6DPHlyiec1WlK5EhMcwIDAQAB",
   "description": "管理职业方案、文字和作品附件，支持 BOSS 直聘后台沟通及按次授权的企业招聘表单辅助填写。",
   "minimum_chrome_version": "109",

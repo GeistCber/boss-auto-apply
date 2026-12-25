@@ -142,6 +142,9 @@
   JOBS.LAST = [eligible('seventh'), eligible('extra')];
   JOBS.QUOTA = [eligible('reminder','reminder'),eligible('last-place'),eligible('must-not-click')];
   JOBS.ALLSEEN = [eligible('first'), eligible('second')];
+  JOBS.NESTED = [eligible('shared'),eligible('only-one')];
+  JOBS.DUPLICATE = [eligible('shared'),eligible('only-two')];
+  JOBS.SLOWACK = [eligible('slowack','slowack')];
   JOBS.GOAL = Array.from({length: 10}, (_, i) => ({
     ...JOBS.CAD[0], id: 'goal-' + i, title: 'CAD开发' + i,
     tags: ['CAD', '经验不限', i === 0 ? '硕士' : (i % 2 ? '本科' : '大专')],
@@ -196,10 +199,17 @@
       a.addEventListener('click', (event) => event.preventDefault());
       li.appendChild(a);
       li.addEventListener('click', () => selectJob(job.id));
-      listEl.appendChild(li);
+      if (query==='NESTED') {
+        li.className='job-card-box';
+        titleRow.className='job-title clearfix';
+        footer.querySelector('.company-name').className='boss-name';
+        footer.querySelector('.job-area').className='company-location';
+        const outer=el('div','job-card-wrap');
+        outer.append(li);listEl.append(outer);
+      } else listEl.appendChild(li);
     }
     document.getElementById('navLog').textContent = `夹具日志：${readLog().length} 条｜当前页 ${jobs.length} 个职位`;
-    if (['UNLIMITED', 'MORE', 'LAST', 'ALLSEEN'].includes(query)) listEl.append(el('li', 'job-list-end', '没有更多职位了'));
+    if (['UNLIMITED', 'MORE', 'LAST', 'ALLSEEN','NESTED','DUPLICATE'].includes(query)) listEl.append(el('li', 'job-list-end', '没有更多职位了'));
   }
 
   function selectJob(jobId) {
@@ -377,6 +387,7 @@
       document.getElementById('modalRoot').append(box);
       return;
     }
+    if (job.mode === 'slowack') { setTimeout(()=>showSuccessModal(job),7100); return; }
     if (job.mode === 'timeout') return;
     if (job.mode === 'ai') writeLog({ type: 'greeting', jobId: job.id, text: document.getElementById('greeting').innerText });
     if (job.mode === 'strict') writeLog({ type: 'greeting', jobId: job.id, text: document.getElementById('greeting').value });
@@ -415,6 +426,17 @@
     }
   });
 
+  if (['BLANK','SLOWLIST','EMPTY','LOGINLATE','FLICKER'].includes(query)) {
+    searchNote.textContent='页面加载中 '.repeat(100);
+    if(query==='FLICKER'){
+      listEl.appendChild(el('li','job-list-end','没有更多职位了'));
+      setTimeout(()=>{jobs=[eligible('after-empty')];renderCards();},650);
+    }
+    if(query==='SLOWLIST')setTimeout(()=>{jobs=[eligible('latecard')];renderCards();},6500);
+    if(query==='EMPTY')listEl.appendChild(el('li','job-list-end','没有更多职位了'));
+    if(query==='LOGINLATE')setTimeout(()=>listEl.appendChild(el('li','login-box','请先登录')),1200);
+    return;
+  }
   if (!jobs.length) {
     listEl.appendChild(el('li', 'empty', '暂时没有更多职位'));
   } else {

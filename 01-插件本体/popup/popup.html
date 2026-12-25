@@ -53,7 +53,7 @@
           <button id="stopBtn" type="button" class="btn btn-danger" hidden>停止任务</button>
         </div>
         <div id="launchSummary"></div>
-        <p id="quickSteps">自动沟通 · 补发岗位话术 · 收到对方文字回复后发送简历</p>
+        <p id="quickSteps">快速筛选 · 投递并发送固定开场白 · 后续用手机沟通</p>
         <p id="feedback" class="feedback" role="status" aria-live="polite"></p>
       </section>
 
@@ -259,6 +259,14 @@
         </section>
 
         <section id="tab-settings" class="tab-panel" role="tabpanel">
+          <div class="card" id="probeCard" hidden>
+            <div class="card-head"><h2>职位页自检</h2><button type="button" class="btn btn-line" id="probeList">只读检测</button></div>
+            <p class="hint">只读检测优先检查上次搜索组。检测全部会依次核对每组首页，不投递、不改历史。请保持大面板打开。</p>
+            <button type="button" class="btn btn-line" id="probeAll">检测全部搜索组</button>
+            <button type="button" class="btn btn-line" id="probeStop" hidden>停止检测</button>
+            <p class="hint" id="probeResult" role="status"></p>
+            <details id="probeDetails" hidden><summary>分组结果</summary><ol id="probeRows"></ol></details>
+          </div>
           <div class="card" id="idleUpdate" hidden>
             <div class="card-head"><h2>扩展更新</h2><button class="btn btn-line" type="button" id="reloadOnly">重新加载扩展</button></div>
             <p class="hint">空闲时加载本地新版，保留历史和原设置，不启动投递。</p>
@@ -280,8 +288,8 @@
             </div>
             <label class="check-row"><input id="includeClosing" type="checkbox"><span>字数允许时，附上当前岗位方案的结尾</span></label>
             <p class="hint">按职位名、技能和描述匹配。试运行可在日志展开全文。不会上传视频。</p>
-            <label class="check-row"><input id="autoFollow" type="checkbox"><span>详细模式和定时任务也自动补发交流词、回复后发简历</span></label>
-            <p class="hint">快速投递已包含自动跟进。上述首次沟通方式适用于详细模式和单岗。请保持 Edge 运行和 BOSS 登录，可在日志逐条停止跟进。</p>
+            <label class="check-row"><input id="autoFollow" type="checkbox"><span>详细模式和定时任务也补发一次岗位开场白</span></label>
+            <p class="hint">快速投递已包含固定开场白。平台只发默认招呼时，核实后补发一次。对方已回复就停止，后续由你在手机上处理。</p>
           </div>
           <input id="pageSeconds" type="hidden" value="3">
           <input id="detailSeconds" type="hidden" value="6">
@@ -431,6 +439,8 @@
   </div>
   <script src="../lib/edition.js"></script><script src="../lib/profiles.js"></script>
   <script src="../lib/shared.js"></script>
+  <script src="../lib/materials.js"></script>
+  <script src="../lib/vault.js"></script>
   <script src="../lib/watchdog.js"></script>
   <script src="roles.js"></script>
   <script src="popup.js"></script>

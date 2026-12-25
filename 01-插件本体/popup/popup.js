@@ -22,6 +22,7 @@
   let logRenderKey = '';
   let feedbackTimer = null;
   let startingLimit = false;
+  let incompatible = false;
   const roles = window.BossRoleEditor({ state, saveConfig, switchTab, dirty: () => saveTimer !== null });
 
   if (isFull) {
@@ -38,6 +39,9 @@
     renderSuggestionChips();
     bindEvents();
     await loadState();
+    const worker = await send({ type:'PING' });
+    incompatible = !worker?.backgroundWait || !S.BUILD || worker.build!==S.BUILD ||
+      chrome.runtime.getManifest().version!==S.BUILD;
     roles.init();
     hydrateForm();
     $('includeClosing').dispatchEvent(new Event('change'));
@@ -48,18 +52,17 @@
       const now = S.todayKey(new Date());
       if (day !== now) { day = now; updateDynamic(); }
     }, 30000);
+    if (incompatible) {
+      setFeedback('后台与界面版本不一致，请到 edge://extensions/ 重新加载扩展。','error');
+      return;
+    }
     if (isFull) {
       globalThis.checkJobWorker().catch(() => {});
-      const worker = await send({ type: 'PING' });
       setInterval(() => {
         if (state.run.active && state.run.source === 'until_limit') {
           globalThis.checkJobWorker().catch(() => {});
         }
       }, 15000);
-      if (!worker?.backgroundWait) {
-        setFeedback('请重新加载扩展以启用后台调度更新。', 'error');
-        document.title += ' · 待加载';
-      }
     }
   }
 
@@ -451,6 +454,10 @@
   }
 
   function bindEvents() {
+    $('probeCard').hidden=!isFull;
+    $('probeList').addEventListener('click',()=>probeList(false));
+    $('probeAll').addEventListener('click',()=>probeList(true));
+    $('probeStop').addEventListener('click',()=>{cancelProbe=true;});
     $('openStudio').addEventListener('click',async()=>{
       const [tab]=await chrome.tabs.query({active:true,currentWindow:true});
       const target=tab?.url?.startsWith('https://') && !/(^|\.)zhipin\.com$/i.test(new URL(tab.url).hostname)
@@ -509,9 +516,14 @@
       }
       if (changes[K.config]?.newValue && !hydrating) {
         const incoming = S.normalizeConfig(changes[K.config].newValue);
-        if (JSON.stringify(incoming.roleBook) !== JSON.stringify(state.config.roleBook)) {
-          state.config.roleBook = incoming.roleBook;
+        if (JSON.stringify(incoming) !== JSON.stringify(state.config)) {
+          const conflict=saveTimer !== null;
+          clearTimeout(saveTimer);
+          saveTimer=null;
+          state.config=incoming;
           roles.sync(incoming.roleBook);
+          hydrateForm();
+          if(conflict) setFeedback('另一窗口已修改设置，已加载最新保存值，请核对后再启动。','error');
           changed = true;
         }
       }
@@ -617,12 +629,118 @@
     setTimeout(refreshState, 250);
   }
 
+  let cancelProbe=false;
+  async function probeList(all=false) {
+    const button=$('probeList'),status=$('probeResult');
+    if(!isFull || button.disabled || incompatible)return;
+    cancelProbe=false;
+    button.disabled=$('probeAll').disabled=true;
+    $('probeStop').hidden=false;
+    $('probeRows').replaceChildren();
+    $('probeDetails').hidden=true;
+    let page,target,completed=0,total=0,failures=0,scanned=0;
+    const matches=new Set(), prior=new Set(), identified=new Set();
+    const show=(msg)=>{
+      status.textContent=msg;
+      if(all) document.title='BOSS 自动投递助手 v'+S.BUILD+' · 只读 '+completed+'/'+total+
+        ' · 卡片 '+scanned+' · 去重后 '+identified.size+' · 已处理 '+prior.size+
+        ' · 符合 '+matches.size+' · 异常 '+failures+' · '+msg.slice(0,40);
+    };
+    const guard=()=>{
+      if(cancelProbe||state.run.active)throw Error('已停止检测');
+    };
+    try{
+      if(state.run.active || (saveTimer!==null && JSON.stringify(collectConfig())!==JSON.stringify(state.config)))
+        throw Error('请等当前任务结束且设置已保存。');
+      const cfg=S.quickConfig(state.config), check=S.validateConfigForRun(cfg);
+      if(!check.ok || !cfg.degrees.length) throw Error(check.message||'请先选择学历。');
+      const queue=S.buildQueue(cfg).queries;
+      const preferred=queue.find(q=>q.url===state.run.queue?.[state.run.queueIndex]?.url)||queue[0];
+      const targets=all?queue:[preferred];
+      total=targets.length;
+      const materials=(await MaterialVault.list()).filter(m=>m.kind==='text'&&m.auto&&m.enabled&&m.platform!=='form');
+      const seen=Object.fromEntries(Object.entries(state.history.seen).map(([k,v])=>[k,{status:v.status}]));
+      const panel=await chrome.tabs.getCurrent();
+      for(const item of targets){
+        guard();
+        if(page){
+          for(let n=0;n<cfg.delays.minSeconds;n++){
+            await send({type:'WAIT_FOR_UI',ms:1000});
+            guard();
+          }
+          const old=await chrome.tabs.get(page.id);
+          if(old.active||old.windowId!==panel.windowId||old.pendingUrl||S.requiresVerification(old.url)||
+             !S.urlMatchesJobQuery(old.url,target.url))throw Error('工作页状态变化，已停止检测');
+        }
+        target=item;
+        if(!S.isBossJobUrl(target.url)||S.requiresVerification(target.url))throw Error('搜索地址无效');
+        show('正在检查 '+target.label+' …');
+        if(!page)page=await chrome.tabs.create({windowId:panel.windowId,active:false,url:'about:blank'});
+        await chrome.tabs.update(page.id,{active:false,url:target.url,autoDiscardable:false});
+        const started=Date.now();
+        let last='',summary='';
+        while(Date.now()-started<18000){
+        await send({type:'WAIT_FOR_UI',ms:600});
+        guard();
+        const tab=await chrome.tabs.get(page.id);
+        if(tab.active || tab.windowId!==page.windowId || state.run.active)throw Error('页面或任务状态已改变，已停止自检。');
+        if(S.requiresVerification(tab.url)||/登录|验证|异常|限制/.test(tab.title||''))throw Error('请先在原站处理登录或验证。');
+        if(tab.status!=='complete'||tab.pendingUrl)continue;
+        if(!S.urlMatchesJobQuery(tab.url,target.url)){
+          if(Date.now()-started<2300)continue;
+          throw Error('未进入目标搜索页，请在原站核对跳转。');
+        }
+        const report=await Promise.race([
+          chrome.tabs.sendMessage(tab.id,{type:'LIST_PROBE',url:target.url,keyword:target.keyword,cfg,materials,seen}).catch(()=>null),
+          new Promise(resolve=>setTimeout(resolve,1800,null))
+        ]);
+        if(report?.blocked)throw Error('平台提示登录、限制或验证，已停止自检。');
+        if(!report || (!report.identified && !report.empty)){last='';continue;}
+        const key=JSON.stringify(report);
+        if(key!==last || (report.empty&&Date.now()-started<2400)){last=key;continue;}
+        scanned+=report.cards;
+        for(const id of report.ids)identified.add(id);
+        for(const id of report.matchedIds)matches.add(id);
+        for(const id of report.previousIds)prior.add(id);
+        summary=target.label+' · '+(report.empty?'页面明确显示无职位':
+          '卡片 '+report.cards+'，可核实 '+report.identified+'，历史已处理 '+report.previous+'，符合条件 '+report.qualified)+
+          ' · '+((Date.now()-started)/1000).toFixed(1)+' 秒';
+        break;
+        }
+        if(!summary){
+          failures++;
+          summary=target.label+' · 列表未就绪或无法识别，请核实原站。';
+        }
+        completed++;
+        if(all){
+          const row=document.createElement('li');
+          row.textContent=summary;
+          $('probeRows').append(row);
+          $('probeDetails').hidden=false;
+        }
+        show(summary);
+        if(failures>=2)throw Error('多组列表无法识别，暂停检查');
+      }
+      if(all)show('检测结束 · 共 '+completed+' 组，异常 '+failures+' 组，去重后 '+identified.size+' 个岗位，历史已处理 '+prior.size+'，符合 '+matches.size+'。未投递。');
+    }catch(error){
+      show(error.message+'（'+completed+'/'+total+'）');
+    }finally{
+      if(page){
+        const t=await chrome.tabs.get(page.id).catch(()=>null);
+        if(t&&!t.active&&t.windowId===page.windowId&&!t.pendingUrl&&S.urlMatchesJobQuery(t.url,target.url))
+          await chrome.tabs.remove(t.id).catch(()=>{});
+      }
+      button.disabled=$('probeAll').disabled=false;
+      $('probeStop').hidden=true;
+    }
+  }
+
   async function reloadIdle() {
     if (!isFull || state.run.active) return;
     const self = await chrome.tabs.getCurrent();
     const stored = await chrome.storage.local.get([K.runState,K.history]);
     if (stored[K.runState]?.active || stored[K.history]?.records.some(r => r.follow?.state === 'checking' &&
-        /正在补发|正在核对简历/.test(r.follow.note))) return setFeedback('请等待当前操作结束。','error');
+        /正在补发|正在发送岗位固定话术/.test(r.follow.note))) return setFeedback('请等待当前操作结束。','error');
     await chrome.storage.local.set({reloadTicket:{mode:'panel', windowId:self.windowId, createdAt:Date.now(),
       chatId:(await chrome.storage.session.get('followTabId')).followTabId}});
     chrome.runtime.reload();
@@ -656,7 +774,7 @@
       const data = await chrome.storage.local.get([K.config,K.runState,K.history]);
       if (data[K.runState]?.active) continue;
       if (data[K.history]?.records.some(r => r.follow?.state === 'checking' &&
-          /正在补发|正在核对简历/.test(r.follow.note))) continue;
+          /正在补发|正在发送岗位固定话术/.test(r.follow.note))) continue;
       const ticket = {runId:run.runId,batchId:run.batchId,windowId:self.windowId,
         chatId:(await chrome.storage.session.get('followTabId')).followTabId,createdAt:Date.now()};
       if (!S.canResumeAfterReload(ticket, data[K.runState], data[K.config], Date.now())) break;
@@ -803,7 +921,7 @@
   function updateHero() {
     roles.summary();
     const today = S.todayKey(new Date());
-    const daily = state.history.daily[today] || S.freshDaily();
+    const daily = S.displayedDay(state.history,state.run,today);
     const cfg = state.config;
     const max = cfg.limits.dailyMax;
     const reserved = daily.reservations?.length || 0;
@@ -826,7 +944,7 @@
       const group = run.queue?.length ? (run.queueIndex + 1) + '/' + run.queue.length : '0/0';
       const sent = state.history.records.filter(r => (r.batchId || r.runId) === (run.batchId || run.runId));
       const verified = sent.filter(r => r.verifiedAt).length;
-      const review = sent.filter(r => r.follow?.state === 'review').length;
+      const review = sent.filter(r => !r.verifiedAt && r.follow?.state === 'review').length;
       const unverified = sent.filter(r => !r.verifiedAt);
       const outstanding = unverified.filter(r => !r.follow?.greetingClaimed && S.followActive(r)).length;
       const attachments = sent.filter(r => r.resumeStatus === '会话中已看到本人发送的简历').length;
@@ -858,11 +976,11 @@
     const quick = $('quickMode').checked;
     limitBtn.hidden = !quick || run.active;
     const blocked = S.platformBlocked(state.platformLimitDay, run);
-    limitBtn.disabled = hydrating || run.active || startingLimit || blocked;
+    limitBtn.disabled = incompatible || hydrating || run.active || startingLimit || blocked;
     limitBtn.textContent = blocked ? '今日平台已达上限' : startingLimit ? '正在启动…' : '一键投到上限';
     if (quick) startBtn.textContent = '投 ' + cfg.quickTarget + ' 个';
-    $('quickSteps').textContent = run.active ? '停止搜索后，已沟通岗位仍会按设置跟进。' :
-      '自动沟通 · 补发话术 · 回复后发简历' + (max ? ' · 今日上限 ' + max + ' 个' : ' · 本地不限量');
+    $('quickSteps').textContent = run.active ? '停止搜索后，已投岗位仍可完成首条话术。' :
+      '投递并发送固定开场白 · 后续用手机沟通' + (max ? ' · 今日上限 ' + max + ' 个' : ' · 本地不限量');
     const dryBtn = $('dryBtn');
     const stopBtn = $('stopBtn');
     startBtn.hidden = dryBtn.hidden = run.active;
@@ -879,9 +997,9 @@
       $('runMessage').textContent = run.current || '正在运行…';
       $('runCounts').textContent = S.summarizeRun(run);
     } else {
-      startBtn.disabled = startingLimit || hydrating || blocked;
+      startBtn.disabled = incompatible || startingLimit || hydrating || blocked;
       if (blocked) $('quickSteps').textContent = '已达到平台上限，今天仍可筛选和核对已有会话。';
-      dryBtn.disabled = startingLimit || hydrating;
+      dryBtn.disabled = incompatible || startingLimit || hydrating;
       stopBtn.hidden = true;
       if (run.startedAt) {
         const okReasons = ['search_exhausted', 'dry_run_done', 'stopped', 'daily_limit_local', 'goal_met'];
@@ -933,14 +1051,14 @@
   }
 
   let followKey = '';
-  // 没有本人话术回执的记录优先，其次是有回执但后续跟进需要复查的记录。
+  // 仅展示首条话术处理状态。
   function byAttention(a, b) {
-    const rank = r => !r.verifiedAt ? 0 : r.follow?.state === 'review' ? 1 : 2;
+    const rank = r => r.verifiedAt ? 1 : 0;
     return rank(a) - rank(b) || b.at - a.at;
   }
 
   function renderFollow() {
-    const entries = state.history.records.filter(r => r.follow && (S.followActive(r) || r.follow.state === 'review')).sort(byAttention);
+    const entries = state.history.records.filter(r => r.batchId === state.run.batchId && r.follow?.initialOnly && !r.verifiedAt && (S.followActive(r) || r.follow.state === 'review')).sort(byAttention);
     const key = JSON.stringify([state.run.active, entries.map(r => [r.at, r.follow.state, r.follow.note])]);
     if (key === followKey) return;
     followKey = key;
@@ -949,7 +1067,7 @@
     host.hidden = !entries.length;
     if (!entries.length) return;
     const heading = document.createElement('h2');
-    heading.textContent = '自动跟进 · ' + entries.length;
+    heading.textContent = '首条话术处理 · ' + entries.length;
     host.append(heading);
     for (const record of entries) {
       const line = document.createElement('div');
@@ -957,7 +1075,7 @@
       const status = document.createElement('p');
       status.textContent = (record.follow.state === 'review' ? '待核实 · ' : '') + record.follow.note;
       line.append(record.company + ' · ' + record.title, status);
-      for (const [action, label] of [['check', '立即检查并继续'], ['stop', '停止跟进']]) {
+      for (const [action, label] of [['stop', '停止补发']]) {
         const button = document.createElement('button');
         button.type = 'button';
         button.textContent = label;
@@ -1053,13 +1171,13 @@
     $('batchReceipt').hidden = !rows.length;
     const verified = rows.filter(r => r.verifiedAt).length;
     const attachments = rows.filter(r => r.resumeStatus === '会话中已看到本人发送的简历').length;
-    const review = rows.filter(r => r.follow?.state === 'review').length;
+    const review = rows.filter(r => !r.verifiedAt && r.follow?.state === 'review').length;
     $('batchSummary').textContent = '已沟通 ' + rows.length + ' · 话术有回执 ' + verified +
       ' · 暂无回执 ' + (rows.length - verified) + ' · 已核实附件 ' + attachments +
-      ' · 跟进待核实 ' + review;
+      ' · 话术待核实 ' + review;
     $('batchRows').replaceChildren(...rows.sort(byAttention).map(r => {
       const row = document.createElement('div');
-      const review = r.follow?.state === 'review';
+      const review = !r.verifiedAt && r.follow?.state === 'review';
       if (review || !r.verifiedAt) row.className = 'needs-check';
       row.textContent = [r.company, r.title, r.greetingStatus, r.resumeStatus,
         r.material ? '资料 · '+r.material.name+' / v'+r.material.revision : '',
@@ -1090,8 +1208,8 @@
       follow.type = 'checkbox';
       follow.id = 'followOne';
       follow.disabled = !run.single.contact || run.configSnapshot?.greeting?.mode !== 'auto';
-      label.append(follow, follow.disabled ? '未识别招聘方称呼或非自动模式，跟进不可用' :
-        '仅此岗自动补发交流词，收到对方文字回复后发简历');
+      label.append(follow, follow.disabled ? '未识别招聘方称呼或非自动模式，补发不可用' :
+        '仅此岗自动补发一次固定开场白，后续用手机沟通');
       const button = document.createElement('button');
       button.id = 'applyOne';
       button.disabled = S.platformBlocked(state.platformLimitDay, run);
@@ -1157,5 +1275,11 @@
   function updateDynamic() {
     updateHero();
     renderLogs();
+    if (incompatible) {
+      for (const id of ['untilLimitBtn','startBtn','dryBtn','applyList','previewOne','applyOne','auditMissing','reloadContinue']) {
+        if ($(id)) $(id).disabled=true;
+      }
+      document.title+=' · 需重载';
+    }
   }
 })();
